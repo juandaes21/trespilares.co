@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { createApp } from './server.mjs';
 const env = {CONNECT_API_TOKEN:'a'.repeat(40),GTM_API_KEY:'fixture-only',GTM_ACCOUNT_SID:'ln_ac_fixture'};
@@ -96,3 +97,56 @@ test('pending invitation rejects wrong member or terminal rows',async()=>withApp
 test('missing member id remains partial and never promises no duplicate',async()=>withOutreach(async post=>{
  const {member_id,...without}=draft;const r=await post('/v1/outreach/preview',without);assert.equal(r.status,200);const b=await r.json();assert.equal(b.duplicate_check,'partial_recent_five_only');assert.equal(b.member_check,null);
 }));
+
+const pilotDraft={kind:'invitation',profile_url:'https://www.linkedin.com/in/test-fixture',text:'Hola, me gustaría conectar.',member_id:'123',profile_id:'ACoAAfixture'};
+async function withPilot(run,{draft=pilotDraft,enabled=true,connections=[],response='success'}={}) {
+ const fingerprint=createHash('sha256').update(JSON.stringify({account_sid:account.sid,draft})).digest('hex');
+ const calls=[];
+ const app=createApp({env:{...env,CONNECT_ENABLE_OUTBOUND:String(enabled),CONNECT_PILOT_FINGERPRINT:fingerprint},request:async(url,opts)=>{
+   if(url.endsWith('linkedin-accounts/search'))return wrap([account]);
+   if(url.endsWith('linkedin-connections/search'))return wrap(connections);
+   if(url.endsWith('linkedin-connection-requests/search'))return wrap([]);
+   if(url.endsWith('/send')){
+     const body=JSON.parse(opts.body);calls.push({url,body});
+     if(response==='timeout')throw Error('fixture timeout');
+     if(response==='quota')return new Response(JSON.stringify({success:false,error:{code:'rate_limited'}}),{status:429});
+     return new Response(JSON.stringify({success:true,operation:'action',item:{sid:'test_result',linkedin_account_sid:account.sid,ln_member_id:draft.member_id,client_reference:body.client_reference,sent_at:'2026-12-01T18:00:00Z'}}));
+   }
+   throw Error('unexpected route');
+ }});
+ await new Promise(resolve=>app.listen(0,'127.0.0.1',resolve));
+ const base='http://127.0.0.1:'+app.address().port;
+ const post=(path,b)=>fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+env.CONNECT_API_TOKEN},body:JSON.stringify(b)});
+ const preview=async d=>{const r=await post('/v1/outreach/preview',d);assert.equal(r.status,200);return r.json()};
+ const execute=(p,extra={})=>post('/v1/outreach/execute',{approval_token:p.approval_token,approve:true,confirmed_manual_duplicate_check:true,confirmed_exact_recipient_and_text:true,confirmed_recipient_consent:true,...extra});
+ try {await run({post,preview,execute,calls,fingerprint});} finally {app.closeAllConnections();await new Promise(resolve=>app.close(resolve));}
+}
+test('pilot disabled by default makes no external send',async()=>withPilot(async({preview,execute,calls})=>{
+ const p=await preview(pilotDraft);assert.equal(p.outbound_enabled,false);
+ assert.equal((await execute(p)).status,403);assert.equal(calls.length,0);
+},{enabled:false}));
+test('pilot requires individual consent and exact fingerprint, then sends only once',async()=>withPilot(async({preview,execute,calls,fingerprint})=>{
+ const p=await preview(pilotDraft);assert.equal(p.pilot_fingerprint,fingerprint);assert.equal(p.outbound_enabled,true);
+ assert.equal((await execute(p,{confirmed_recipient_consent:false})).status,400);
+ const altered=await preview({...pilotDraft,text:'Other text'});assert.equal((await execute(altered)).status,403);
+ assert.equal(calls.length,0);
+ const r=await execute(p);assert.equal(r.status,200);assert.equal((await r.json()).sent,true);
+ assert.equal(calls[0].url.endsWith('linkedin-connection-requests/send'),true);
+ assert.equal(calls[0].body.profile_id,pilotDraft.profile_id);assert.equal(calls[0].body.note,pilotDraft.text);
+ assert.equal((await execute(p)).status,409);assert.equal(calls.length,1);
+}));
+test('pilot message requires an existing connection',async()=>withPilot(async({preview,execute,calls})=>{
+ const d={...pilotDraft,kind:'message'};const p=await preview(d);assert.equal((await execute(p)).status,409);assert.equal(calls.length,0);
+},{draft:{...pilotDraft,kind:'message'}}));
+test('pilot sends a message to a known connection using exact text',async()=>withPilot(async({preview,execute,calls})=>{
+ const p=await preview({...pilotDraft,kind:'message'});const r=await execute(p);assert.equal(r.status,200);
+ assert.equal(calls[0].url.endsWith('linkedin-messages/send'),true);assert.equal(calls[0].body.text,pilotDraft.text);assert.equal(calls[0].body.ln_member_id,'123');
+},{draft:{...pilotDraft,kind:'message'},connections:[{linkedin_account_sid:account.sid,ln_member_id:'123'}]}));
+test('unknown outcome stops further attempts',async()=>withPilot(async({preview,execute,calls})=>{
+ const p=await preview(pilotDraft);const r=await execute(p);assert.equal(r.status,502);assert.equal((await r.json()).sent,null);
+ assert.equal((await execute(p)).status,409);assert.equal(calls.length,1);
+},{response:'timeout'}));
+test('provider quota stops further attempts',async()=>withPilot(async({preview,execute,calls})=>{
+ const p=await preview(pilotDraft);const r=await execute(p);assert.equal(r.status,429);assert.equal((await r.json()).sent,null);
+ assert.equal((await execute(p)).status,409);assert.equal(calls.length,1);
+},{response:'quota'}));
