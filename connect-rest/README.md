@@ -1,6 +1,6 @@
 # Tres Pilares Connect — REST (prueba de concepto)
 
-Servicio aislado de solo lectura. Sin PostgreSQL, sin OpenAI API, sin escrituras en Sheets ni envíos. El CRM comercial sigue siendo el Google Sheets existente. No utilizar esta rama como fuente de los servicios existentes.
+Servicio aislado de lectura y preparación comercial. Sin PostgreSQL, sin OpenAI API, sin escrituras en Sheets ni envíos. El CRM comercial sigue siendo el Google Sheets existente. No utilizar esta rama como fuente de los servicios existentes.
 
 ## Configuración segura
 
@@ -26,3 +26,11 @@ Node 20+: cd connect-rest && npm test && npm start. Docker desde la raíz del re
 Crear un servicio separado en Railway desde feat/tres-pilares-connect-rest, Dockerfile connect-rest/Dockerfile; no modificar los servicios existentes. Configurar secretos antes de exponer el acceso privado. Un eventual GPT Action o MCP propio requiere comprobar que ChatGPT admite y ejecuta la conexión; un REST funcional por sí solo no habilita herramientas en este chat.
 
 Documentación de GTM: https://docs.gtm-api.com/quickstart, https://docs.gtm-api.com/authentication, https://docs.gtm-api.com/concepts/pagination-and-filtering, https://docs.gtm-api.com/kb/inbox-and-message-sync. LinkedIn puede restringir automatización externa; no implementar envíos sin aprobación humana y validación de condiciones.
+
+## v0.2 — preparación y aprobación comercial (sin envío)
+- POST /v1/outreach/preview: JSON {kind:"invitation"|"message",profile_url,text,member_id?}. Valida cuenta, destinatario y texto; detecta coincidencias en las cinco conexiones más recientes únicamente. No certifica ausencia de duplicados ni consulta invitaciones pendientes. El operador debe revisar ambas cosas en LinkedIn.
+- POST /v1/outreach/approve: JSON {approval_token,approve:true,confirmed_manual_duplicate_check:true}. El token firmado dura diez minutos y vincula destinatario, texto y cuenta. No es una autorización de envío ni un registro persistente; puede reutilizarse durante su vigencia porque no ejecuta efectos externos. No compartirlo.
+- La respuesta reviewed_manual_send_required indica un borrador revisado, NO un mensaje enviado. Registrar fecha real en CRM solo tras verificación del envío en LinkedIn.
+- El límite de 200 caracteres de invitación y 2000 de mensaje son límites internos conservadores, no permisos de LinkedIn. No hay envío masivo ni reintentos de envío.
+- GTM documenta POST /api/linkedin-connection-requests/send y POST /api/linkedin-messages/send, pero declara uso de navegador de terceros. LinkedIn exige autorización para automatizar contactos y mensajes: https://www.linkedin.com/legal/user-agreement (8.2). No hay llamadas a estos endpoints. Para habilitar envíos se requiere verificar autorización específica de LinkedIn y permisos, además de idempotencia persistente, control de pendientes, cuotas, auditoría y aprobación por acción. No usar el token de aprobación como prueba de autorización del proveedor.
+- El servicio Railway debe quedar fijado al commit de esta rama que pasó las pruebas para evitar reconstruir accidentalmente main. 
