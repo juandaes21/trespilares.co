@@ -40,12 +40,13 @@ test('conversation read uses scoped search and latest activity sort',async()=>wi
 test('wrong account row fails closed',async()=>withApp(async(url)=>url.endsWith('linkedin-accounts/search')?wrap([account]):wrap([{sid:'ln_cv_fixture',linkedin_account_sid:'ln_ac_other'}]),async get=>assert.equal((await get('/v1/conversations')).status,502)));
 test('rate limit is returned without automatic retry',async()=>withApp(async()=>new Response(JSON.stringify({success:false,error:{code:'rate_limited'}}),{status:429}),async get=>assert.equal((await get('/v1/account')).status,429)));
 
-async function withOutreach(run,rows=[]) {
+async function withOutreach(run,rows=[],pending=[]) {
  let calls=[];
  const app=createApp({env,request:async(url)=>{
    calls.push(url);
    if(url.endsWith('linkedin-accounts/search')) return wrap([account]);
    if(url.endsWith('linkedin-connections/search')) return wrap(rows);
+   if(url.endsWith('linkedin-connection-requests/search')) return wrap(pending);
    throw Error('unexpected provider endpoint');
  }});
  await new Promise(resolve=>app.listen(0,'127.0.0.1',resolve));
@@ -61,7 +62,7 @@ test('outreach requires authentication and validates profile',async()=>withOutre
 }));
 test('preview and approval preserve exact draft and never send',async()=>withOutreach(async(post,calls)=>{
  const p=await post('/v1/outreach/preview',draft);assert.equal(p.status,200);
- const b=await p.json();assert.equal(b.outbound_enabled,false);assert.equal(b.duplicate_check,'partial_recent_five_only');
+ const b=await p.json();assert.equal(b.outbound_enabled,false);assert.equal(b.duplicate_check,'stored_member_lookup'); assert.equal(b.member_check.stored_pending_invitation,false);
  assert.equal((await post('/v1/outreach/approve',{approval_token:b.approval_token,approve:true})).status,400);
  assert.equal((await post('/v1/outreach/approve',{approval_token:b.approval_token+'a',approve:true,confirmed_manual_duplicate_check:true})).status,400);
  const a=await post('/v1/outreach/approve',{approval_token:b.approval_token,approve:true,confirmed_manual_duplicate_check:true});assert.equal(a.status,200);
@@ -75,4 +76,23 @@ test('known recent connection prevents invitation, but allows message draft',asy
 },[{linkedin_account_sid:account.sid,ln_member_id:'123'}]));
 test('oversized invitation blocked',async()=>withOutreach(async post=>{
  assert.equal((await post('/v1/outreach/preview',{...draft,text:'a'.repeat(201)})).status,400);
+}));
+
+test('pending stored invitation prevents new invitation draft',async()=>withOutreach(async(post)=>{
+ const r=await post('/v1/outreach/preview',draft);assert.equal(r.status,409);assert.equal((await r.json()).error,'pending_invitation_in_stored_data');
+},[],[{sid:'request_fixture',linkedin_account_sid:account.sid,ln_member_id:'123',removal_kind:null}]));
+test('pending invitation search scopes account and member and strips notes',async()=>withApp(async(url,opts)=>{
+ if(url.endsWith('linkedin-accounts/search'))return wrap([account]);
+ assert.ok(url.endsWith('linkedin-connection-requests/search'));
+ assert.deepEqual(JSON.parse(opts.body).filter,{linkedin_account_sid:{eq:account.sid},removal_kind:{is_null:true},ln_member_id:{eq:'123'}});
+ return wrap([{sid:'request_fixture',linkedin_account_sid:account.sid,ln_member_id:'123',removal_kind:null,note:'private'}]);
+},async get=>{
+ const r=await get('/v1/invitations/pending?member_id=123');assert.equal(r.status,200);assert.equal((await r.json()).items[0].note,undefined);
+}));
+test('pending invitation rejects wrong member or terminal rows',async()=>withApp(async(url)=>url.endsWith('linkedin-accounts/search')?wrap([account]):wrap([{linkedin_account_sid:account.sid,ln_member_id:'456',removal_kind:'accepted'}]),async get=>{
+ assert.equal((await get('/v1/invitations/pending?member_id=123')).status,502);
+ assert.equal((await get('/v1/invitations/pending')).status,502);
+}));
+test('missing member id remains partial and never promises no duplicate',async()=>withOutreach(async post=>{
+ const {member_id,...without}=draft;const r=await post('/v1/outreach/preview',without);assert.equal(r.status,200);const b=await r.json();assert.equal(b.duplicate_check,'partial_recent_five_only');assert.equal(b.member_check,null);
 }));
