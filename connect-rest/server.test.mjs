@@ -39,3 +39,40 @@ test('conversation read uses scoped search and latest activity sort',async()=>wi
 },async get=>{const r=await get('/v1/conversations'); assert.equal(r.status,200); assert.equal((await r.json()).items[0].secret,undefined);}));
 test('wrong account row fails closed',async()=>withApp(async(url)=>url.endsWith('linkedin-accounts/search')?wrap([account]):wrap([{sid:'ln_cv_fixture',linkedin_account_sid:'ln_ac_other'}]),async get=>assert.equal((await get('/v1/conversations')).status,502)));
 test('rate limit is returned without automatic retry',async()=>withApp(async()=>new Response(JSON.stringify({success:false,error:{code:'rate_limited'}}),{status:429}),async get=>assert.equal((await get('/v1/account')).status,429)));
+
+async function withOutreach(run,rows=[]) {
+ let calls=[];
+ const app=createApp({env,request:async(url)=>{
+   calls.push(url);
+   if(url.endsWith('linkedin-accounts/search')) return wrap([account]);
+   if(url.endsWith('linkedin-connections/search')) return wrap(rows);
+   throw Error('unexpected provider endpoint');
+ }});
+ await new Promise(resolve=>app.listen(0,'127.0.0.1',resolve));
+ const base='http://127.0.0.1:'+app.address().port;
+ const post=(path,b,auth=true)=>fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json',...(auth?{Authorization:'Bearer '+env.CONNECT_API_TOKEN}:{})},body:JSON.stringify(b)});
+ try {await run(post,calls);} finally {app.closeAllConnections();await new Promise(resolve=>app.close(resolve));}
+}
+const draft={kind:'invitation',profile_url:'https://www.linkedin.com/in/test-fixture/',text:'Hola, me gustaría conectar.',member_id:'123'};
+test('outreach requires authentication and validates profile',async()=>withOutreach(async(post,calls)=>{
+ assert.equal((await post('/v1/outreach/preview',draft,false)).status,401);
+ assert.equal(calls.length,0);
+ assert.equal((await post('/v1/outreach/preview',{...draft,profile_url:'https://evil.example/in/test'})).status,400);
+}));
+test('preview and approval preserve exact draft and never send',async()=>withOutreach(async(post,calls)=>{
+ const p=await post('/v1/outreach/preview',draft);assert.equal(p.status,200);
+ const b=await p.json();assert.equal(b.outbound_enabled,false);assert.equal(b.duplicate_check,'partial_recent_five_only');
+ assert.equal((await post('/v1/outreach/approve',{approval_token:b.approval_token,approve:true})).status,400);
+ assert.equal((await post('/v1/outreach/approve',{approval_token:b.approval_token+'a',approve:true,confirmed_manual_duplicate_check:true})).status,400);
+ const a=await post('/v1/outreach/approve',{approval_token:b.approval_token,approve:true,confirmed_manual_duplicate_check:true});assert.equal(a.status,200);
+ const result=await a.json();assert.equal(result.sent,false);assert.equal(result.status,'reviewed_manual_send_required');assert.equal(result.draft.text,draft.text);
+ assert.equal((await post('/v1/outreach/send',draft)).status,405);
+ assert.ok(calls.every(url=>url.endsWith('/search')));
+}));
+test('known recent connection prevents invitation, but allows message draft',async()=>withOutreach(async(post)=>{
+ assert.equal((await post('/v1/outreach/preview',draft)).status,409);
+ const r=await post('/v1/outreach/preview',{...draft,kind:'message'});assert.equal(r.status,200);assert.equal((await r.json()).recent_connection_match,true);
+},[{linkedin_account_sid:account.sid,ln_member_id:'123'}]));
+test('oversized invitation blocked',async()=>withOutreach(async post=>{
+ assert.equal((await post('/v1/outreach/preview',{...draft,text:'a'.repeat(201)})).status,400);
+}));
