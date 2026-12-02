@@ -110,7 +110,7 @@ async function withPilot(run,{draft=pilotDraft,enabled=true,connections=[],respo
      const body=JSON.parse(opts.body);calls.push({url,body});
      if(response==='timeout')throw Error('fixture timeout');
      if(response==='quota')return new Response(JSON.stringify({success:false,error:{code:'rate_limited'}}),{status:429});
-     return new Response(JSON.stringify({success:true,operation:'action',item:{sid:'test_result',linkedin_account_sid:account.sid,ln_member_id:draft.member_id,client_reference:body.client_reference,sent_at:'2026-12-01T18:00:00Z'}}));
+     return new Response(JSON.stringify({success:true,operation:'action',item:{sid:'test_result',linkedin_account_sid:account.sid,ln_member_id:draft.member_id??'456',linkedin_conversation_sid:'ln_cv_fixture',text:body.text,client_reference:body.client_reference,sent_at:'2026-12-01T18:00:00Z'}}));
    }
    throw Error('unexpected route');
  }});
@@ -150,3 +150,15 @@ test('provider quota stops further attempts',async()=>withPilot(async({preview,e
  const p=await preview(pilotDraft);const r=await execute(p);assert.equal(r.status,429);assert.equal((await r.json()).sent,null);
  assert.equal((await execute(p)).status,409);assert.equal(calls.length,1);
 },{response:'quota'}));
+
+const profilePilot={kind:'message',profile_url:'https://www.linkedin.com/in/test-fixture',text:'Test message with consent.',member_id:null};
+test('profile URL pilot sends regular DM without previous conversation or member ID',async()=>withPilot(async({preview,execute,calls})=>{
+ const {member_id,...d}=profilePilot;
+ const p=await preview(d);assert.equal(p.pilot_eligible,true);assert.equal(p.outbound_enabled,true);
+ assert.equal(p.connection_check,'provider_first_degree_guard');
+ const r=await execute(p);assert.equal(r.status,200);
+ const result=await r.json();assert.equal(result.sent,true);assert.equal(result.recipient_verification,'provider_resolved_profile_requires_manual_verification');
+ assert.equal(calls.length,1);assert.equal(calls[0].body.public_identifier,profilePilot.profile_url);
+ assert.equal(calls[0].body.ln_member_id,undefined);assert.equal(calls[0].body.text,profilePilot.text);
+ assert.equal((await execute(p)).status,409);assert.equal(calls.length,1);
+},{draft:profilePilot}));
