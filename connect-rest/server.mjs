@@ -39,8 +39,8 @@ export function createApp({env = process.env, request = fetch} = {}) {
     if (u.protocol !== 'https:' || !['www.linkedin.com','linkedin.com'].includes(u.hostname) || u.username || u.password || u.port || !/^\/in\/[a-zA-Z0-9_%.-]+\/?$/.test(u.pathname))
       throw error(400, 'invalid_profile_url');
     const profile_url = 'https://www.linkedin.com' + u.pathname.replace(/\/$/, '');
-    const text = b.text;
-    if (typeof text !== 'string' || text !== text.trim() || !text || [...text].length > (b.kind === 'invitation' ? 200 : 2000) || /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/.test(text))
+    const text = b.kind==='invitation' && b.text===undefined ? '' : b.text;
+    if (typeof text !== 'string' || text !== text.trim() || (!text && b.kind!=='invitation') || [...text].length > (b.kind === 'invitation' ? 200 : 2000) || /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/.test(text))
       throw error(400, 'invalid_text');
     const member_id = b.member_id === undefined ? null : b.member_id;
     if (member_id !== null && (typeof member_id !== 'string' || !/^\d{1,25}$/.test(member_id))) throw error(400, 'invalid_member_id');
@@ -118,7 +118,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
     const client_reference=pilotRef(a,draft);
     const entity=draft.kind==='invitation'?'linkedin-connection-requests':'linkedin-messages';
     const payload=draft.kind==='invitation'
-      ? {linkedin_account_sid:a.sid,...(draft.profile_id && draft.member_id ? {profile_id:draft.profile_id} : {public_identifier:draft.profile_url}),note:draft.text,client_reference}
+      ? {linkedin_account_sid:a.sid,...(draft.profile_id && draft.member_id ? {profile_id:draft.profile_id} : {public_identifier:draft.profile_url}),...(draft.text ? {note:draft.text} : {}),client_reference}
       : {linkedin_account_sid:a.sid,...(draft.member_id ? {ln_member_id:draft.member_id} : {public_identifier:draft.profile_url}),text:draft.text,client_reference};
     let response,result;
     try {
@@ -129,7 +129,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
       result=await response.json();
     } catch { return {httpStatus:502,body:{status:'outcome_unknown',sent:null,client_reference,manual_reconciliation_required:true}}; }
     const row=result?.item;
-    if (response.ok && result?.success===true && result.operation==='action' && row?.linkedin_account_sid===a.sid && typeof row.sid==='string' && row.sid.length>0 && (draft.member_id ? String(row.ln_member_id)===draft.member_id : typeof row.ln_member_id==='string' && /^\d+$/.test(row.ln_member_id) && (draft.kind==='invitation' ? row.note===draft.text : row.text===draft.text && validSid(row.linkedin_conversation_sid,'ln_cv_'))) && row.client_reference===client_reference && typeof row.sent_at==='string' && Number.isFinite(Date.parse(row.sent_at))) {
+    if (response.ok && result?.success===true && result.operation==='action' && row?.linkedin_account_sid===a.sid && typeof row.sid==='string' && row.sid.length>0 && (draft.member_id ? String(row.ln_member_id)===draft.member_id : typeof row.ln_member_id==='string' && /^\d+$/.test(row.ln_member_id) && (draft.kind==='invitation' ? (draft.text ? row.note===draft.text : row.note==null || row.note==='') : row.text===draft.text && validSid(row.linkedin_conversation_sid,'ln_cv_'))) && row.client_reference===client_reference && typeof row.sent_at==='string' && Number.isFinite(Date.parse(row.sent_at))) {
       return {httpStatus:200,body:{status:'provider_confirmed',sent:true,client_reference,provider_sid:row.sid,sent_at:row.sent_at,kind:draft.kind,recipient_verification:draft.member_id?'member_id_match':'provider_resolved_profile_requires_manual_verification',verify_in_linkedin:true}};
     }
     const code=result?.error?.code;
@@ -156,7 +156,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
-      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.3.3', mode:'individual_pilot'});
+      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.3.4', mode:'individual_pilot'});
       if (!token || token.length < 32 || !gtmKey) throw error(503, 'configuration_required');
       const actual = req.headers.authorization || '';
       if (!timingSafeEqual(hash(actual), hash('Bearer ' + token))) throw error(401, 'unauthorized');
