@@ -162,3 +162,37 @@ test('profile URL pilot sends regular DM without previous conversation or member
  assert.equal(calls[0].body.ln_member_id,undefined);assert.equal(calls[0].body.text,profilePilot.text);
  assert.equal((await execute(p)).status,409);assert.equal(calls.length,1);
 },{draft:profilePilot}));
+
+const fixtureRef='tp-'+'c'.repeat(64);
+async function withReferenceRefresh(run,{foreign=false,missing=false}={}) {
+ const calls=[];
+ const app=createApp({env,request:async(url,opts)=>{
+   const body=JSON.parse(opts.body);
+   calls.push({url,body});
+   if(url.endsWith('linkedin-accounts/search'))return wrap([account]);
+   if(url.endsWith('linkedin-messages/search')){
+     assert.deepEqual(body.filter,{linkedin_account_sid:{eq:account.sid},client_reference:{eq:fixtureRef}});
+     return wrap(missing?[]:[{sid:'ln_ms_fixture',linkedin_account_sid:foreign?'ln_ac_foreign':account.sid,client_reference:fixtureRef,type:'outbox',messenger_type:'linkedin',linkedin_conversation_sid:'ln_cv_fixture'}]);
+   }
+   if(url.endsWith('linkedin-messages/get-my-latest')){
+     assert.deepEqual(body,{linkedin_conversation_sid:'ln_cv_fixture',page_size:10});
+     return wrap([{sid:'ln_ms_reply',linkedin_account_sid:account.sid,linkedin_conversation_sid:'ln_cv_fixture',messenger_type:'linkedin',type:'inbox',text:'Received',sent_at:'2026-12-02T17:00:00Z'}]);
+   }
+   throw Error('unexpected route');
+ }});
+ await new Promise(resolve=>app.listen(0,'127.0.0.1',resolve));
+ const post=(ref=fixtureRef,auth=true)=>fetch('http://127.0.0.1:'+app.address().port+'/v1/messages/refresh-by-reference',{method:'POST',headers:{'Content-Type':'application/json',...(auth?{Authorization:'Bearer '+env.CONNECT_API_TOKEN}:{})},body:JSON.stringify({client_reference:ref})});
+ try {await run(post,calls);} finally {app.closeAllConnections();await new Promise(resolve=>app.close(resolve));}
+}
+test('refresh by sent reference resolves and reads exact conversation without sending',async()=>withReferenceRefresh(async(post,calls)=>{
+ const r=await post();assert.equal(r.status,200);const data=await r.json();assert.equal(data.conversation_sid,'ln_cv_fixture');assert.equal(data.items[0].type,'inbox');assert.equal(data.items[0].text,'Received');assert.ok(calls.every(c=>!c.url.endsWith('/send')));
+}));
+test('reference refresh rejects foreign account before browser read',async()=>withReferenceRefresh(async(post,calls)=>{
+ assert.equal((await post()).status,502);assert.equal(calls.length,2);
+},{foreign:true}));
+test('reference refresh returns not found without reading unknown thread',async()=>withReferenceRefresh(async(post,calls)=>{
+ assert.equal((await post()).status,404);assert.equal(calls.length,2);
+},{missing:true}));
+test('reference refresh requires authentication and valid reference',async()=>withReferenceRefresh(async(post,calls)=>{
+ assert.equal((await post(fixtureRef,false)).status,401);assert.equal(calls.length,0);assert.equal((await post('invalid')).status,400);assert.equal(calls.length,1);
+}));
