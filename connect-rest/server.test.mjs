@@ -222,3 +222,21 @@ test('invitation without note omits note upstream and preserves individual appro
 test('messages still require nonempty text',async()=>withOutreach(async post=>{
  const r=await post('/v1/outreach/preview',{...draft,kind:'message',text:''});assert.equal(r.status,400);
 }));
+
+for(const [connected,pending,expected] of [[true,false,'connected'],[false,true,'pending'],[false,false,'unknown'],[true,true,'inconsistent']]){
+ test('member check classifies stored evidence: '+expected,async()=>withApp(async(url,opts)=>{
+  if(url.endsWith('linkedin-accounts/search'))return wrap([account]);
+  const filter=JSON.parse(opts.body).filter;
+  assert.deepEqual(filter.ln_member_id,{eq:'123'});
+  const base={linkedin_account_sid:account.sid,ln_member_id:'123'};
+  if(url.endsWith('linkedin-connections/search'))return wrap(connected?[{...base,connected_at:'2026-12-02T20:00:00Z'}]:[]);
+  if(url.endsWith('linkedin-connection-requests/search'))return wrap(pending?[{...base,removal_kind:null,sent_at:'2026-12-02T19:00:00Z',last_check_at:'2026-12-02T19:10:00Z'}]:[]);
+  throw Error('unexpected request');
+ },async get=>{
+  const r=await get('/v1/outreach/member-check?member_id=123');
+  assert.equal(r.status,200);const result=await r.json();
+  assert.equal(result.state,expected);assert.equal(result.stored_connection,connected);assert.equal(result.stored_pending_invitation,pending);
+  assert.equal(result.live_check_required,true);assert.equal(result.connected_at,connected?'2026-12-02T20:00:00Z':null);
+  assert.equal(result.invitation_sent_at,pending?'2026-12-02T19:00:00Z':null);
+ }));
+}
