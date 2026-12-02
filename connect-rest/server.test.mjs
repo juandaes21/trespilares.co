@@ -211,3 +211,14 @@ test('profile URL invitation requires manual duplicate review and exact approval
  assert.equal(calls[0].body.note,urlInvitation.text);assert.equal(calls[0].body.profile_id,undefined);
  assert.equal((await execute(p)).status,409);assert.equal(calls.length,1);
 },{draft:urlInvitation}));
+
+test('invitation without note omits note upstream and preserves individual approval',async()=>withPilot(async({preview,execute,calls})=>{
+ const {member_id,text,...draft}=urlInvitation;
+ const p=await preview(draft);assert.equal(p.draft.text,'');assert.equal(p.outbound_enabled,true);
+ const r=await execute(p);assert.equal(r.status,200);assert.equal((await r.json()).sent,true);
+ assert.equal(calls.length,1);assert.equal(Object.hasOwn(calls[0].body,'note'),false);
+ assert.equal((await execute(p)).status,409);
+},{draft:{...urlInvitation,text:''}}));
+test('messages still require nonempty text',async()=>withOutreach(async post=>{
+ const r=await post('/v1/outreach/preview',{...draft,kind:'message',text:''});assert.equal(r.status,400);
+}));
