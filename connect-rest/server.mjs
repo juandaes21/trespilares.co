@@ -99,7 +99,10 @@ export function createApp({env = process.env, request = fetch} = {}) {
       list('linkedin-connections', a, 'connected_at', ['ln_member_id','connected_at'], {ln_member_id:{eq:memberId}}),
       pendingInvitations(a, memberId)
     ]);
-    return {stored_connection:connections.items.length > 0, stored_pending_invitation:pending.items.length > 0, source:'gtm_stored_copy', live_check_required:true};
+    const stored_connection=connections.items.length>0;
+    const stored_pending_invitation=pending.items.length>0;
+    const state=stored_connection && stored_pending_invitation ? 'inconsistent' : stored_connection ? 'connected' : stored_pending_invitation ? 'pending' : 'unknown';
+    return {stored_connection,stored_pending_invitation,state,member_id:memberId,connected_at:connections.items[0]?.connected_at??null,invitation_sent_at:pending.items[0]?.sent_at??null,invitation_last_check_at:pending.items[0]?.last_check_at??null,checked_at:new Date().toISOString(),source:'gtm_stored_copy',live_check_required:true};
   }
   async function sendPilot(a,draft) {
     if (!outboundEnabled) throw error(403,'pilot_not_enabled');
@@ -156,7 +159,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
-      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.3.4', mode:'individual_pilot'});
+      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.3.5', mode:'individual_pilot'});
       if (!token || token.length < 32 || !gtmKey) throw error(503, 'configuration_required');
       const actual = req.headers.authorization || '';
       if (!timingSafeEqual(hash(actual), hash('Bearer ' + token))) throw error(401, 'unauthorized');
