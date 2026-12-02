@@ -18,7 +18,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
   const outboundEnabled = env.CONNECT_ENABLE_OUTBOUND === 'true' && /^[a-f0-9]{64}$/.test(pilotFingerprint);
   const draftFingerprint = (a,draft) => hash(JSON.stringify({account_sid:a.sid,draft})).toString('hex');
   let pilotAttempted = false;
-  const pilotRef = (a,draft) => 'tp-' + hash(JSON.stringify([a.sid,draft.kind,draft.member_id,draft.kind==='message'?draft.text:'invitation'])).toString('hex');
+  const pilotRef = (a,draft) => 'tp-' + hash(JSON.stringify([a.sid,draft.kind,draft.member_id ?? draft.profile_url.toLowerCase(),draft.kind==='message'?draft.text:'invitation'])).toString('hex');
   // Draft approvals bind the exact recipient and text and expire after ten minutes.
   const sign = payload => createHmac('sha256', token).update('outreach-v1:' + payload).digest('base64url');
   async function jsonBody(req) {
@@ -104,10 +104,14 @@ export function createApp({env = process.env, request = fetch} = {}) {
   async function sendPilot(a,draft) {
     if (!outboundEnabled) throw error(403,'pilot_not_enabled');
     if (draftFingerprint(a,draft)!==pilotFingerprint) throw error(403,'pilot_draft_not_authorized');
-    if (!draft.member_id || (draft.kind==='invitation' && !draft.profile_id)) throw error(400,'pilot_recipient_identifiers_required');
-    const check=await checkMember(a,draft.member_id);
-    if (draft.kind==='invitation' && (check.stored_connection || check.stored_pending_invitation)) throw error(409,'duplicate_in_stored_data');
-    if (draft.kind==='message' && !check.stored_connection) throw error(409,'existing_connection_required');
+    if (draft.kind==='invitation' && (!draft.member_id || !draft.profile_id)) throw error(400,'pilot_recipient_identifiers_required');
+    if (draft.member_id) {
+      const check=await checkMember(a,draft.member_id);
+      if (draft.kind==='invitation' && (check.stored_connection || check.stored_pending_invitation)) throw error(409,'duplicate_in_stored_data');
+      if (draft.kind==='message' && !check.stored_connection) throw error(409,'existing_connection_required');
+    }
+    // When only the verified profile URL is supplied, GTM resolves it and enforces
+    // its documented first-degree connection guard. No InMail or fallback send.
     if (pilotAttempted) throw error(409,'pilot_attempt_already_made_check_linkedin');
     // Set synchronously before the first external send, including on uncertain outcomes.
     pilotAttempted=true;
@@ -115,7 +119,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
     const entity=draft.kind==='invitation'?'linkedin-connection-requests':'linkedin-messages';
     const payload=draft.kind==='invitation'
       ? {linkedin_account_sid:a.sid,profile_id:draft.profile_id,note:draft.text,client_reference}
-      : {linkedin_account_sid:a.sid,ln_member_id:draft.member_id,text:draft.text,client_reference};
+      : {linkedin_account_sid:a.sid,...(draft.member_id ? {ln_member_id:draft.member_id} : {public_identifier:draft.profile_url}),text:draft.text,client_reference};
     let response,result;
     try {
       response=await request(BASE+'/api/'+entity+'/send',{
@@ -125,8 +129,8 @@ export function createApp({env = process.env, request = fetch} = {}) {
       result=await response.json();
     } catch { return {httpStatus:502,body:{status:'outcome_unknown',sent:null,client_reference,manual_reconciliation_required:true}}; }
     const row=result?.item;
-    if (response.ok && result?.success===true && result.operation==='action' && row?.linkedin_account_sid===a.sid && typeof row.sid==='string' && row.sid.length>0 && String(row.ln_member_id)===draft.member_id && row.client_reference===client_reference && typeof row.sent_at==='string' && Number.isFinite(Date.parse(row.sent_at))) {
-      return {httpStatus:200,body:{status:'provider_confirmed',sent:true,client_reference,provider_sid:row.sid,sent_at:row.sent_at,kind:draft.kind,verify_in_linkedin:true}};
+    if (response.ok && result?.success===true && result.operation==='action' && row?.linkedin_account_sid===a.sid && typeof row.sid==='string' && row.sid.length>0 && (draft.member_id ? String(row.ln_member_id)===draft.member_id : typeof row.ln_member_id==='string' && /^\d+$/.test(row.ln_member_id) && row.text===draft.text && validSid(row.linkedin_conversation_sid,'ln_cv_')) && row.client_reference===client_reference && typeof row.sent_at==='string' && Number.isFinite(Date.parse(row.sent_at))) {
+      return {httpStatus:200,body:{status:'provider_confirmed',sent:true,client_reference,provider_sid:row.sid,sent_at:row.sent_at,kind:draft.kind,recipient_verification:draft.member_id?'member_id_match':'provider_resolved_profile_requires_manual_verification',verify_in_linkedin:true}};
     }
     const code=result?.error?.code;
     return {httpStatus:response.status===429?429:502,body:{status:'provider_result_requires_review',sent:null,client_reference,provider_code:typeof code==='string'&&/^[a-z_]{1,60}$/.test(code)?code:'unverified_response',manual_reconciliation_required:true}};
@@ -138,7 +142,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
-      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.3.0', mode:'individual_pilot'});
+      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.3.1', mode:'individual_pilot'});
       if (!token || token.length < 32 || !gtmKey) throw error(503, 'configuration_required');
       const actual = req.headers.authorization || '';
       if (!timingSafeEqual(hash(actual), hash('Bearer ' + token))) throw error(401, 'unauthorized');
@@ -159,7 +163,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
           if (draft.kind === 'invitation' && member_check?.stored_pending_invitation) throw error(409, 'pending_invitation_in_stored_data');
           const packet = {draft, account_sid:a.sid, nonce:randomUUID(), expires_at:Date.now()+10*60*1000};
           const payload = Buffer.from(JSON.stringify(packet)).toString('base64url');
-          return send(res, 200, {status:'preview_only', draft, approval_token:payload+'.'+sign(payload), recent_connection_match:known, duplicate_check:member_check?'stored_member_lookup':'partial_recent_five_only', member_check, pilot_fingerprint:draftFingerprint(a,draft), pilot_eligible:!!draft.member_id&&(draft.kind==='message'||!!draft.profile_id), required_checks:['verify_current_connection_and_pending_invitation_in_linkedin','review_recipient_and_exact_text','review_platform_terms_and_obtain_recipient_consent_for_pilot'], outbound_enabled:outboundEnabled&&draftFingerprint(a,draft)===pilotFingerprint});
+          return send(res, 200, {status:'preview_only', draft, approval_token:payload+'.'+sign(payload), recent_connection_match:known, duplicate_check:member_check?'stored_member_lookup':'partial_recent_five_only', member_check, pilot_fingerprint:draftFingerprint(a,draft), pilot_eligible:draft.kind==='message'||(!!draft.member_id&&!!draft.profile_id),connection_check:draft.kind==='message'&&!draft.member_id?'provider_first_degree_guard':'stored_member_lookup_if_available', required_checks:['verify_current_connection_and_pending_invitation_in_linkedin','review_recipient_and_exact_text','review_platform_terms_and_obtain_recipient_consent_for_pilot'], outbound_enabled:outboundEnabled&&draftFingerprint(a,draft)===pilotFingerprint});
         }
         if (b.approve !== true || b.confirmed_manual_duplicate_check !== true || typeof b.approval_token !== 'string' || b.approval_token.length > 7000)
           throw error(400, 'explicit_review_required');
