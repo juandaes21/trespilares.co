@@ -110,7 +110,7 @@ async function withPilot(run,{draft=pilotDraft,enabled=true,connections=[],respo
      const body=JSON.parse(opts.body);calls.push({url,body});
      if(response==='timeout')throw Error('fixture timeout');
      if(response==='quota')return new Response(JSON.stringify({success:false,error:{code:'rate_limited'}}),{status:429});
-     return new Response(JSON.stringify({success:true,operation:'action',item:{sid:'test_result',linkedin_account_sid:account.sid,ln_member_id:draft.member_id??'456',linkedin_conversation_sid:'ln_cv_fixture',text:body.text,client_reference:body.client_reference,sent_at:'2026-12-01T18:00:00Z'}}));
+     return new Response(JSON.stringify({success:true,operation:'action',item:{sid:'test_result',linkedin_account_sid:account.sid,ln_member_id:draft.member_id??'456',linkedin_conversation_sid:'ln_cv_fixture',text:body.text,note:body.note,client_reference:body.client_reference,sent_at:'2026-12-01T18:00:00Z'}}));
    }
    throw Error('unexpected route');
  }});
@@ -196,3 +196,18 @@ test('reference refresh returns not found without reading unknown thread',async(
 test('reference refresh requires authentication and valid reference',async()=>withReferenceRefresh(async(post,calls)=>{
  assert.equal((await post(fixtureRef,false)).status,401);assert.equal(calls.length,0);assert.equal((await post('invalid')).status,400);assert.equal(calls.length,1);
 }));
+
+const urlInvitation={kind:'invitation',profile_url:'https://www.linkedin.com/in/test-fixture',text:'Invitation test with consent.',member_id:null};
+test('profile URL invitation requires manual duplicate review and exact approval',async()=>withPilot(async({preview,execute,calls})=>{
+ const {member_id,...draft}=urlInvitation;
+ const p=await preview(draft);assert.equal(p.pilot_eligible,true);assert.equal(p.outbound_enabled,true);
+ assert.equal(p.duplicate_check,'partial_recent_five_only');
+ assert.equal((await execute(p,{confirmed_manual_duplicate_check:false})).status,400);
+ assert.equal((await execute(p,{confirmed_recipient_consent:false})).status,400);
+ assert.equal(calls.length,0);
+ const r=await execute(p);assert.equal(r.status,200);assert.equal((await r.json()).sent,true);
+ assert.equal(calls[0].url.endsWith('linkedin-connection-requests/send'),true);
+ assert.equal(calls[0].body.public_identifier,urlInvitation.profile_url);
+ assert.equal(calls[0].body.note,urlInvitation.text);assert.equal(calls[0].body.profile_id,undefined);
+ assert.equal((await execute(p)).status,409);assert.equal(calls.length,1);
+},{draft:urlInvitation}));
