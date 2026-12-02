@@ -104,7 +104,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
   async function sendPilot(a,draft) {
     if (!outboundEnabled) throw error(403,'pilot_not_enabled');
     if (draftFingerprint(a,draft)!==pilotFingerprint) throw error(403,'pilot_draft_not_authorized');
-    if (draft.kind==='invitation' && (!draft.member_id || !draft.profile_id)) throw error(400,'pilot_recipient_identifiers_required');
+    // Invitations may use the exact approved public profile URL. The explicit manual duplicate check is mandatory; the stored member check applies when an ID is available.
     if (draft.member_id) {
       const check=await checkMember(a,draft.member_id);
       if (draft.kind==='invitation' && (check.stored_connection || check.stored_pending_invitation)) throw error(409,'duplicate_in_stored_data');
@@ -118,7 +118,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
     const client_reference=pilotRef(a,draft);
     const entity=draft.kind==='invitation'?'linkedin-connection-requests':'linkedin-messages';
     const payload=draft.kind==='invitation'
-      ? {linkedin_account_sid:a.sid,profile_id:draft.profile_id,note:draft.text,client_reference}
+      ? {linkedin_account_sid:a.sid,...(draft.profile_id && draft.member_id ? {profile_id:draft.profile_id} : {public_identifier:draft.profile_url}),note:draft.text,client_reference}
       : {linkedin_account_sid:a.sid,...(draft.member_id ? {ln_member_id:draft.member_id} : {public_identifier:draft.profile_url}),text:draft.text,client_reference};
     let response,result;
     try {
@@ -129,7 +129,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
       result=await response.json();
     } catch { return {httpStatus:502,body:{status:'outcome_unknown',sent:null,client_reference,manual_reconciliation_required:true}}; }
     const row=result?.item;
-    if (response.ok && result?.success===true && result.operation==='action' && row?.linkedin_account_sid===a.sid && typeof row.sid==='string' && row.sid.length>0 && (draft.member_id ? String(row.ln_member_id)===draft.member_id : typeof row.ln_member_id==='string' && /^\d+$/.test(row.ln_member_id) && row.text===draft.text && validSid(row.linkedin_conversation_sid,'ln_cv_')) && row.client_reference===client_reference && typeof row.sent_at==='string' && Number.isFinite(Date.parse(row.sent_at))) {
+    if (response.ok && result?.success===true && result.operation==='action' && row?.linkedin_account_sid===a.sid && typeof row.sid==='string' && row.sid.length>0 && (draft.member_id ? String(row.ln_member_id)===draft.member_id : typeof row.ln_member_id==='string' && /^\d+$/.test(row.ln_member_id) && (draft.kind==='invitation' ? row.note===draft.text : row.text===draft.text && validSid(row.linkedin_conversation_sid,'ln_cv_'))) && row.client_reference===client_reference && typeof row.sent_at==='string' && Number.isFinite(Date.parse(row.sent_at))) {
       return {httpStatus:200,body:{status:'provider_confirmed',sent:true,client_reference,provider_sid:row.sid,sent_at:row.sent_at,kind:draft.kind,recipient_verification:draft.member_id?'member_id_match':'provider_resolved_profile_requires_manual_verification',verify_in_linkedin:true}};
     }
     const code=result?.error?.code;
@@ -156,7 +156,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
-      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.3.2', mode:'individual_pilot'});
+      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.3.3', mode:'individual_pilot'});
       if (!token || token.length < 32 || !gtmKey) throw error(503, 'configuration_required');
       const actual = req.headers.authorization || '';
       if (!timingSafeEqual(hash(actual), hash('Bearer ' + token))) throw error(401, 'unauthorized');
@@ -183,7 +183,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
           if (draft.kind === 'invitation' && member_check?.stored_pending_invitation) throw error(409, 'pending_invitation_in_stored_data');
           const packet = {draft, account_sid:a.sid, nonce:randomUUID(), expires_at:Date.now()+10*60*1000};
           const payload = Buffer.from(JSON.stringify(packet)).toString('base64url');
-          return send(res, 200, {status:'preview_only', draft, approval_token:payload+'.'+sign(payload), recent_connection_match:known, duplicate_check:member_check?'stored_member_lookup':'partial_recent_five_only', member_check, pilot_fingerprint:draftFingerprint(a,draft), pilot_eligible:draft.kind==='message'||(!!draft.member_id&&!!draft.profile_id),connection_check:draft.kind==='message'&&!draft.member_id?'provider_first_degree_guard':'stored_member_lookup_if_available', required_checks:['verify_current_connection_and_pending_invitation_in_linkedin','review_recipient_and_exact_text','review_platform_terms_and_obtain_recipient_consent_for_pilot'], outbound_enabled:outboundEnabled&&draftFingerprint(a,draft)===pilotFingerprint});
+          return send(res, 200, {status:'preview_only', draft, approval_token:payload+'.'+sign(payload), recent_connection_match:known, duplicate_check:member_check?'stored_member_lookup':'partial_recent_five_only', member_check, pilot_fingerprint:draftFingerprint(a,draft), pilot_eligible:true,connection_check:draft.kind==='message'&&!draft.member_id?'provider_first_degree_guard':'stored_member_lookup_if_available', required_checks:['verify_current_connection_and_pending_invitation_in_linkedin','review_recipient_and_exact_text','review_platform_terms_and_obtain_recipient_consent_for_pilot'], outbound_enabled:outboundEnabled&&draftFingerprint(a,draft)===pilotFingerprint});
         }
         if (b.approve !== true || b.confirmed_manual_duplicate_check !== true || typeof b.approval_token !== 'string' || b.approval_token.length > 7000)
           throw error(400, 'explicit_review_required');
