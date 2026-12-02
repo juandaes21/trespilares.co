@@ -48,13 +48,13 @@ export function createApp({env = process.env, request = fetch} = {}) {
     if (profile_id !== undefined && (typeof profile_id !== 'string' || !/^[a-zA-Z0-9_-]{8,200}$/.test(profile_id))) throw error(400,'invalid_profile_id');
     return {kind:b.kind, profile_url, text, member_id, ...(profile_id!==undefined?{profile_id}:{})};
   }
-  async function search(entity, body) {
+  async function search(entity, body, {refresh=false}={}) {
     let res, result;
     try {
-      res = await request(BASE + '/api/' + entity + '/search', {
+      res = await request(BASE + '/api/' + entity + (refresh ? '/get-my-latest' : '/search'), {
         method: 'POST',
         headers: {Authorization: 'Bearer ' + gtmKey, 'Content-Type': 'application/json', Accept: 'application/json'},
-        body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(15000)
+        body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(refresh ? 90000 : 15000)
       });
       result = await res.json();
     } catch { throw error(502, 'gtm_unreachable'); }
@@ -135,6 +135,20 @@ export function createApp({env = process.env, request = fetch} = {}) {
     const code=result?.error?.code;
     return {httpStatus:response.status===429?429:502,body:{status:'provider_result_requires_review',sent:null,client_reference,provider_code:typeof code==='string'&&/^[a-z_]{1,60}$/.test(code)?code:'unverified_response',manual_reconciliation_required:true}};
   }
+  async function refreshByReference(a, ref) {
+    if (typeof ref !== 'string' || !/^tp-[a-f0-9]{64}$/.test(ref)) throw error(400,'invalid_client_reference');
+    const found=await search('linkedin-messages',{filter:{linkedin_account_sid:{eq:a.sid},client_reference:{eq:ref}},page_size:5});
+    const rows=found.items.map(r=>r.item);
+    if (rows.some(r=>!r || r.linkedin_account_sid!==a.sid || r.client_reference!==ref || r.type!=='outbox' || r.messenger_type!=='linkedin' || !validSid(r.linkedin_conversation_sid,'ln_cv_'))) throw error(502,'unverified_reference_scope');
+    if (!rows.length) throw error(404,'sent_reference_not_found');
+    if (rows.length!==1 || found.pagination?.has_more===true) throw error(409,'ambiguous_sent_reference');
+    const sid=rows[0].linkedin_conversation_sid;
+    const result=await search('linkedin-messages',{linkedin_conversation_sid:sid,page_size:10},{refresh:true});
+    const messages=result.items.map(r=>r.item);
+    if (messages.some(r=>!r || r.linkedin_account_sid!==a.sid || r.linkedin_conversation_sid!==sid || r.messenger_type!=='linkedin')) throw error(502,'unverified_refreshed_scope');
+    const fields=['sid','linkedin_conversation_sid','type','sent_at','text','is_deleted'];
+    return {account_sid:a.sid,conversation_sid:sid,source:'gtm_head_refresh',fetched_at:new Date().toISOString(),items:messages.slice(0,10).map(r=>pick(r,fields))};
+  }
   function send(res, status, body) {
     res.writeHead(status, {'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'});
     res.end(JSON.stringify(body));
@@ -142,10 +156,16 @@ export function createApp({env = process.env, request = fetch} = {}) {
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
-      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.3.1', mode:'individual_pilot'});
+      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.3.2', mode:'individual_pilot'});
       if (!token || token.length < 32 || !gtmKey) throw error(503, 'configuration_required');
       const actual = req.headers.authorization || '';
       if (!timingSafeEqual(hash(actual), hash('Bearer ' + token))) throw error(401, 'unauthorized');
+      if (req.method === 'POST' && url.pathname === '/v1/messages/refresh-by-reference') {
+        if (!accountSid) throw error(503,'account_sid_configuration_required');
+        const b=await jsonBody(req);
+        const a=await account();
+        return send(res,200,await refreshByReference(a,b.client_reference));
+      }
       if (req.method === 'POST' && ['/v1/outreach/preview','/v1/outreach/approve','/v1/outreach/execute'].includes(url.pathname)) {
         if (!accountSid) throw error(503, 'account_sid_configuration_required');
         const b = await jsonBody(req);
