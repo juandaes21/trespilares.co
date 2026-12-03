@@ -1,5 +1,8 @@
 import test from 'node:test';
 import { createHash } from 'node:crypto';
+import { mkdtemp, rm, readdir, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { createApp } from './server.mjs';
 const env = {CONNECT_API_TOKEN:'a'.repeat(40),GTM_API_KEY:'fixture-only',GTM_ACCOUNT_SID:'ln_ac_fixture'};
@@ -99,10 +102,12 @@ test('missing member id remains partial and never promises no duplicate',async()
 }));
 
 const pilotDraft={kind:'invitation',profile_url:'https://www.linkedin.com/in/test-fixture',text:'Hola, me gustaría conectar.',member_id:'123',profile_id:'ACoAAfixture'};
-async function withPilot(run,{draft=pilotDraft,enabled=true,connections=[],response='success'}={}) {
+async function withPilot(run,{draft=pilotDraft,enabled=true,connections=[],response='success',auditDir}={}) {
+ const ownDir=auditDir===undefined;
+ if(ownDir) auditDir=await mkdtemp(join(tmpdir(),'tp-pilot-test-'));
  const fingerprint=createHash('sha256').update(JSON.stringify({account_sid:account.sid,draft})).digest('hex');
  const calls=[];
- const app=createApp({env:{...env,CONNECT_ENABLE_OUTBOUND:String(enabled),CONNECT_PILOT_FINGERPRINT:fingerprint},request:async(url,opts)=>{
+ const app=createApp({env:{...env,CONNECT_ENABLE_OUTBOUND:String(enabled),CONNECT_PILOT_FINGERPRINT:fingerprint,CONNECT_AUDIT_DIR:auditDir},request:async(url,opts)=>{
    if(url.endsWith('linkedin-accounts/search'))return wrap([account]);
    if(url.endsWith('linkedin-connections/search'))return wrap(connections);
    if(url.endsWith('linkedin-connection-requests/search'))return wrap([]);
@@ -119,7 +124,7 @@ async function withPilot(run,{draft=pilotDraft,enabled=true,connections=[],respo
  const post=(path,b)=>fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+env.CONNECT_API_TOKEN},body:JSON.stringify(b)});
  const preview=async d=>{const r=await post('/v1/outreach/preview',d);assert.equal(r.status,200);return r.json()};
  const execute=(p,extra={})=>post('/v1/outreach/execute',{approval_token:p.approval_token,approve:true,confirmed_manual_duplicate_check:true,confirmed_exact_recipient_and_text:true,confirmed_recipient_consent:true,...extra});
- try {await run({post,preview,execute,calls,fingerprint});} finally {app.closeAllConnections();await new Promise(resolve=>app.close(resolve));}
+ try {await run({post,preview,execute,calls,fingerprint});} finally {app.closeAllConnections();await new Promise(resolve=>app.close(resolve));if(ownDir)await rm(auditDir,{recursive:true,force:true});}
 }
 test('pilot disabled by default makes no external send',async()=>withPilot(async({preview,execute,calls})=>{
  const p=await preview(pilotDraft);assert.equal(p.outbound_enabled,false);
@@ -239,4 +244,31 @@ for(const [connected,pending,expected] of [[true,false,'connected'],[false,true,
   assert.equal(result.live_check_required,true);assert.equal(result.connected_at,connected?'2026-12-02T20:00:00Z':null);
   assert.equal(result.invitation_sent_at,pending?'2026-12-02T19:00:00Z':null);
  }));
+}
+
+test('pilot fails closed without durable audit configuration',async()=>withPilot(async({preview,execute,calls})=>{
+ const p=await preview(pilotDraft);const r=await execute(p);
+ assert.equal(r.status,503);assert.equal((await r.json()).error,'durable_audit_storage_required');assert.equal(calls.length,0);
+},{auditDir:''}));
+for(const response of ['success','timeout','quota']) {
+ test('durable reservation blocks replay across app restarts: '+response,async()=>{
+  const auditDir=await mkdtemp(join(tmpdir(),'tp-restart-test-'));
+  try {
+   await withPilot(async({preview,execute,calls})=>{
+    const p=await preview(pilotDraft);const r=await execute(p);
+    assert.equal(r.status,response==='success'?200:response==='quota'?429:502);
+    assert.equal(calls.length,1);
+   },{auditDir,response});
+   await withPilot(async({preview,execute,calls})=>{
+    const p=await preview(pilotDraft);const r=await execute(p);
+    assert.equal(r.status,409);assert.equal((await r.json()).error,'audit_attempt_exists_reconcile_manually');assert.equal(calls.length,0);
+   },{auditDir});
+   const files=await readdir(auditDir);
+   assert.equal(files.length,3);
+   for(const file of files){
+    const content=await readFile(join(auditDir,file),'utf8');
+    assert.ok(!content.includes(pilotDraft.text));assert.ok(!content.includes(pilotDraft.profile_url));assert.ok(!content.includes(account.sid));
+   }
+  }finally{await rm(auditDir,{recursive:true,force:true});}
+ });
 }
