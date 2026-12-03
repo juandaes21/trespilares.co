@@ -125,6 +125,53 @@ export function createApp({env = process.env, request = fetch} = {}) {
       throw error(502, 'unverified_conversation_scope');
     return {account_sid: a.sid, source: 'gtm_stored_copy', fetched_at: new Date().toISOString(), sort: sortField, items: rows.slice(0,5).map(r => pick(r, fields))};
   }
+  // Query a bounded list of exact profile nicknames in the owning account's stored copy.
+  // Do not fetch LinkedIn profile URLs or refresh, send, or return unrelated rows.
+  const profileNickname = (value, isUrl) => {
+    if (typeof value !== 'string' || value.length > 300) return null;
+    let raw = value;
+    if (isUrl) {
+      let url;
+      try { url = new URL(value); } catch { return null; }
+      if (url.protocol !== 'https:' || !/^(?:(?:www|[a-z]{2})\.)?linkedin\.com$/.test(url.hostname)
+          || url.username || url.password || url.port) return null;
+      const match = url.pathname.match(/^\/in\/([^/]+)(?:\/[a-z]{2})?\/?$/i);
+      if (!match) return null;
+      raw = match[1];
+    }
+    let key;
+    try { key = decodeURIComponent(raw).normalize('NFC').toLowerCase(); } catch { return null; }
+    return /^[\p{L}\p{M}\p{N}._-]{1,140}$/u.test(key) && key !== '.' && key !== '..' ? key : null;
+  };
+  const canonicalProfile = key => 'https://www.linkedin.com/in/' + encodeURIComponent(key);
+  async function lookupConnections(a, input) {
+    const aliases = [...new Set(input.flatMap(key => [key, encodeURIComponent(key), encodeURIComponent(key).replace(/%[0-9A-F]{2}/g, m=>m.toLowerCase())]))];
+    const result = await search('linkedin-connections', {
+      filter: {linkedin_account_sid:{eq:a.sid}, nickname:{in:aliases}, deleted_at:{is_null:true}},
+      page_size:200,
+    });
+    const found = new Map();
+    const keys = new Set(input);
+    for (const entry of result.items) {
+      const row = entry?.item;
+      if (!row || row.linkedin_account_sid !== a.sid) throw error(502,'unverified_row_account_scope');
+      if (row.deleted_at != null || row.removal_kind != null) throw error(502,'unverified_live_connection_scope');
+      const key = profileNickname(row.nickname, false);
+      if (!key || !keys.has(key)) throw error(502,'unverified_profile_scope');
+      const matches = found.get(key) ?? [];
+      matches.push(row);
+      found.set(key,matches);
+    }
+    const complete = result.pagination?.has_more === false && !result.pagination.next_cursor;
+    const iso = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value)
+      && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
+    return {account_sid:a.sid,source:'gtm_stored_copy',checked_at:new Date().toISOString(),complete,
+      results:input.map(key => {
+        const rows = found.get(key) ?? [];
+        const state = rows.length > 1 ? 'ambiguous' : rows.length === 1 && complete ? 'connected' : 'unknown';
+        return {profile_url:canonicalProfile(key),state,connected_at:state==='connected'?iso(rows[0].connected_at):null};
+      })};
+  }
   async function pendingInvitations(a, memberId) {
     const filter = {removal_kind:{is_null:true}, ...(memberId ? {ln_member_id:{eq:memberId}} : {})};
     return list('linkedin-connection-requests', a, 'sent_at', ['sid','linkedin_account_sid','ln_member_id','ln_id','nickname','sent_at','last_check_at','removal_kind'], filter);
@@ -199,6 +246,17 @@ export function createApp({env = process.env, request = fetch} = {}) {
       if (!token || token.length < 32 || !gtmKey) throw error(503, 'configuration_required');
       const actual = req.headers.authorization || '';
       if (!timingSafeEqual(hash(actual), hash('Bearer ' + token))) throw error(401, 'unauthorized');
+      if (req.method === 'POST' && url.pathname === '/v1/connections/lookup') {
+        if (!accountSid) throw error(503,'account_sid_configuration_required');
+        const b=await jsonBody(req);
+        if (Object.keys(b).some(k=>k!=='profile_urls') || !Array.isArray(b.profile_urls)
+            || b.profile_urls.length<1 || b.profile_urls.length>25) throw error(400,'invalid_profile_urls');
+        const keys=b.profile_urls.map(value=>profileNickname(value,true));
+        if (keys.some(key=>!key) || new Set(keys).size!==keys.length) throw error(400,'invalid_profile_urls');
+        const a=await account();
+        if (a.status!=='active') throw error(409,'account_not_active');
+        return send(res,200,await lookupConnections(a,keys));
+      }
       if (req.method === 'POST' && url.pathname === '/v1/messages/refresh-by-reference') {
         if (!accountSid) throw error(503,'account_sid_configuration_required');
         const b=await jsonBody(req);

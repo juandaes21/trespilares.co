@@ -272,3 +272,65 @@ for(const response of ['success','timeout','quota']) {
   }finally{await rm(auditDir,{recursive:true,force:true});}
  });
 }
+
+async function withProfileLookup(request, run, config=env) {
+  const app=createApp({env:config,request});
+  await new Promise(resolve=>app.listen(0,'127.0.0.1',resolve));
+  const url='http://127.0.0.1:'+app.address().port+'/v1/connections/lookup';
+  try {
+    await run((body,auth=true)=>fetch(url,{method:'POST',headers:{
+      'Content-Type':'application/json',...(auth?{Authorization:'Bearer '+env.CONNECT_API_TOKEN}:{})
+    },body:JSON.stringify(body)}));
+  } finally {app.closeAllConnections();await new Promise(resolve=>app.close(resolve));}
+}
+const scopedConnection = (nickname,extra={}) => ({
+  nickname,linkedin_account_sid:account.sid,connected_at:'2026-12-02T14:20:00Z', deleted_at:null, removal_kind:null, ...extra
+});
+test('lookup requests only exact normalized nicknames in one account; returns minimal evidence for 21 profiles',async()=>{
+ const profile_urls=['https://co.linkedin.com/in/nicol%C3%A1s/es?trk=fixture',...Array.from({length:20},(_,i)=>'https://www.linkedin.com/in/prospect-'+i)];
+ let calls=0;
+ await withProfileLookup(async(url,opts)=>{
+   calls++;
+   if(url.endsWith('linkedin-accounts/search')) return wrap([account]);
+   assert.ok(url.endsWith('linkedin-connections/search'));
+   const body=JSON.parse(opts.body);
+   assert.deepEqual(body.filter.linkedin_account_sid,{eq:account.sid});
+   assert.deepEqual(body.filter.deleted_at,{is_null:true});
+   assert.equal(body.page_size,200);
+   assert.ok(body.filter.nickname.in.includes('nicolás'));
+   assert.ok(body.filter.nickname.in.includes('nicol%c3%a1s'));
+   return wrap([scopedConnection('nicolás',{full_name:'Unneeded',secret:'omit-this'}),scopedConnection('prospect-4',{connected_at:null})]);
+ },async lookup=>{
+    const r=await lookup({profile_urls}); assert.equal(r.status,200);
+    const d=await r.json();assert.equal(d.results.length,21);assert.equal(d.complete,true);
+    assert.deepEqual(d.results[0],{profile_url:'https://www.linkedin.com/in/nicol%C3%A1s',state:'connected',connected_at:'2026-12-02T14:20:00.000Z'});
+    assert.equal(d.results[1].state,'unknown');assert.equal(d.results[5].state,'connected');assert.equal(d.results[5].connected_at,null);
+    assert.ok(!JSON.stringify(d).includes('omit-this'));assert.ok(!JSON.stringify(d).includes('Unneeded'));
+ });assert.equal(calls,2);
+});
+test('lookup rejects wrong hosts, duplicate URLs and unauthenticated requests without calling GTM',async()=>withProfileLookup(
+ ()=>assert.fail('No provider request expected'),async lookup=>{
+  assert.equal((await lookup({profile_urls:['https://www.linkedin.com/in/a']},false)).status,401);
+  for(const body of [
+    {profile_urls:['https://linkedin.com.example.org/in/a']},
+    {profile_urls:['https://linkedin.com/in/a','https://www.linkedin.com/in/A']},
+    {profile_urls:['https://linkedin.com/in/a'],account_sid:'other'},
+    {profile_urls:Array.from({length:26},(_,i)=>'https://www.linkedin.com/in/a'+i)},
+  ]) assert.equal((await lookup(body)).status,400);
+}));
+test('lookup rejects an out-of-account or out-of-profile row',async()=>{
+ for(const row of [scopedConnection('requested',{linkedin_account_sid:'ln_ac_other'}),scopedConnection('other')]) {
+  await withProfileLookup(async url=>url.endsWith('linkedin-accounts/search')?wrap([account]):wrap([row]),
+    async lookup=>assert.equal((await lookup({profile_urls:['https://www.linkedin.com/in/requested']})).status,502));
+ }
+});
+test('lookup marks duplicate evidence ambiguous and incomplete evidence unknown',async()=>{
+ for(const [items,has_more,state] of [[[scopedConnection('requested'),scopedConnection('requested')],false,'ambiguous'],[[scopedConnection('requested')],true,'unknown']]) {
+   await withProfileLookup(async url=>url.endsWith('linkedin-accounts/search')?wrap([account]):Response.json({
+      success:true,operation:'search',items:items.map(item=>({item})),pagination:{has_more}
+   }),async lookup=>{
+      const r=await lookup({profile_urls:['https://www.linkedin.com/in/requested']});assert.equal(r.status,200);
+      const d=await r.json();assert.equal(d.results[0].state,state);assert.equal(d.results[0].connected_at,null);
+   });
+ }
+});
