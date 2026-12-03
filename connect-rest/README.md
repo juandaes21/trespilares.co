@@ -55,3 +55,8 @@ Documentación de GTM: https://docs.gtm-api.com/quickstart, https://docs.gtm-api
 - Para kind=message, profile_url es suficiente; member_id es opcional. Con member_id se conserva el control anterior. Sin member_id, se envía public_identifier (URL canónica) a la ruta regular de mensajes, que resuelve el perfil y aplica el control de conexión de primer grado de GTM. No hay InMail ni alternativa automática.
 - Se mantiene la huella de aprobación individual, el consentimiento explícito y la referencia determinista por destinatario y texto. La respuesta con destinatario resuelto por GTM requiere verificar el hilo en LinkedIn. No se registra en el CRM automáticamente.
 - Contrato: https://docs.gtm-api.com/api-reference/linkedin/linkedin_messages/send-linkedin-message . Los tests son simulados; el envío real requiere credenciales y confirmación del proveedor.
+
+
+## Consulta acotada de conexiones por perfil
+
+`POST /v1/connections/lookup` acepta `{"profile_urls":[...]}` con hasta 25 URLs distintas de perfiles de LinkedIn. Usa el mismo Bearer y exige una única cuenta configurada. Consulta exclusivamente la copia almacenada del proveedor por identificador público exacto; no abre LinkedIn, no ejecuta envíos ni dispara sincronizaciones. Devuelve `connected`, `unknown` o `ambiguous` por URL canonicalizada, y `connected_at` solo cuando está verificada. `unknown` no acredita que una persona siga pendiente ni que no sea conexión. Un resultado de página incompleta no confirma una conexión automáticamente.
