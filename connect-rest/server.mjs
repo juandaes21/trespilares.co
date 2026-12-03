@@ -1,11 +1,45 @@
 import http from 'node:http';
 import { timingSafeEqual, createHash, createHmac, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { open, stat } from 'node:fs/promises';
+import { join, isAbsolute } from 'node:path';
 
 const BASE = 'https://app.gtm-api.com/linkedin/v4';
 const hash = s => createHash('sha256').update(s).digest();
 const error = (status, code) => Object.assign(new Error(code), {status, code});
 const pick = (o, fields) => Object.fromEntries(fields.filter(k => o?.[k] !== undefined).map(k => [k, o[k]]));
+// Fail closed unless the operator configures durable storage. Never write raw
+// profile URLs, message text, account IDs, credentials or approval tokens.
+async function auditFile(dir,key,record) {
+  let file;
+  try {
+    file=await open(join(dir,key+'.json'),'wx',0o600);
+    await file.writeFile(JSON.stringify(record)+'\n');
+    await file.sync();
+  } catch(e) {
+    throw error(e.code==='EEXIST'?409:503,e.code==='EEXIST'?'audit_attempt_exists_reconcile_manually':'audit_storage_unavailable');
+  } finally { if(file) await file.close(); }
+}
+async function reserveAudit(dir,a,draft,ref) {
+  if(!dir || !isAbsolute(dir)) throw error(503,'durable_audit_storage_required');
+  try { if(!(await stat(dir)).isDirectory()) throw Error(); }
+  catch { throw error(503,'audit_storage_unavailable'); }
+  const content=draft.kind==='invitation'?'invitation':draft.text;
+  const identities=['url:'+draft.profile_url.toLowerCase(),...(draft.member_id?['member:'+draft.member_id]:[])];
+  const keys=identities.map(identity=>hash(JSON.stringify([a.sid,draft.kind,identity,content])).toString('hex'));
+  // Exclusive creation prevents duplicate sends across processes and restarts.
+  // A partially reserved action is deliberately blocked until human reconciliation.
+  for(const key of keys) await auditFile(dir,'attempt-'+key,{state:'reserved',reference:ref,kind:draft.kind,at:new Date().toISOString()});
+  return async result=>{
+    try {
+      await auditFile(dir,'result-'+ref,{reference:ref,status:result.body.status,sent:result.body.sent,at:new Date().toISOString(),provider_sent_at:result.body.sent_at??null});
+      return result;
+    } catch {
+      // The reservation remains durable; do not send again if result logging fails.
+      return {httpStatus:503,body:{status:'outcome_requires_audit_reconciliation',sent:null,client_reference:ref,manual_reconciliation_required:true}};
+    }
+  };
+}
 const validSid = (s, prefix) => typeof s === 'string' && s.startsWith(prefix) && /^[a-zA-Z0-9_-]{6,100}$/.test(s);
 
 export function createApp({env = process.env, request = fetch} = {}) {
@@ -15,6 +49,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
   // One manually reviewed pilot action, pinned to an exact draft by its fingerprint.
   // No scheduling, bulk sends, or automatic retries. Provider limits remain in force.
   const pilotFingerprint = env.CONNECT_PILOT_FINGERPRINT || '';
+  const auditDir = env.CONNECT_AUDIT_DIR || '';
   const outboundEnabled = env.CONNECT_ENABLE_OUTBOUND === 'true' && /^[a-f0-9]{64}$/.test(pilotFingerprint);
   const draftFingerprint = (a,draft) => hash(JSON.stringify({account_sid:a.sid,draft})).toString('hex');
   let pilotAttempted = false;
@@ -119,6 +154,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
     // Set synchronously before the first external send, including on uncertain outcomes.
     pilotAttempted=true;
     const client_reference=pilotRef(a,draft);
+    const finish=await reserveAudit(auditDir,a,draft,client_reference);
     const entity=draft.kind==='invitation'?'linkedin-connection-requests':'linkedin-messages';
     const payload=draft.kind==='invitation'
       ? {linkedin_account_sid:a.sid,...(draft.profile_id && draft.member_id ? {profile_id:draft.profile_id} : {public_identifier:draft.profile_url}),...(draft.text ? {note:draft.text} : {}),client_reference}
@@ -130,13 +166,13 @@ export function createApp({env = process.env, request = fetch} = {}) {
         body:JSON.stringify(payload),redirect:'error',signal:AbortSignal.timeout(30000)
       });
       result=await response.json();
-    } catch { return {httpStatus:502,body:{status:'outcome_unknown',sent:null,client_reference,manual_reconciliation_required:true}}; }
+    } catch { return finish({httpStatus:502,body:{status:'outcome_unknown',sent:null,client_reference,manual_reconciliation_required:true}}); }
     const row=result?.item;
     if (response.ok && result?.success===true && result.operation==='action' && row?.linkedin_account_sid===a.sid && typeof row.sid==='string' && row.sid.length>0 && (draft.member_id ? String(row.ln_member_id)===draft.member_id : typeof row.ln_member_id==='string' && /^\d+$/.test(row.ln_member_id) && (draft.kind==='invitation' ? (draft.text ? row.note===draft.text : row.note==null || row.note==='') : row.text===draft.text && validSid(row.linkedin_conversation_sid,'ln_cv_'))) && row.client_reference===client_reference && typeof row.sent_at==='string' && Number.isFinite(Date.parse(row.sent_at))) {
-      return {httpStatus:200,body:{status:'provider_confirmed',sent:true,client_reference,provider_sid:row.sid,sent_at:row.sent_at,kind:draft.kind,recipient_verification:draft.member_id?'member_id_match':'provider_resolved_profile_requires_manual_verification',verify_in_linkedin:true}};
+      return finish({httpStatus:200,body:{status:'provider_confirmed',sent:true,client_reference,provider_sid:row.sid,sent_at:row.sent_at,kind:draft.kind,recipient_verification:draft.member_id?'member_id_match':'provider_resolved_profile_requires_manual_verification',verify_in_linkedin:true}});
     }
     const code=result?.error?.code;
-    return {httpStatus:response.status===429?429:502,body:{status:'provider_result_requires_review',sent:null,client_reference,provider_code:typeof code==='string'&&/^[a-z_]{1,60}$/.test(code)?code:'unverified_response',manual_reconciliation_required:true}};
+    return finish({httpStatus:response.status===429?429:502,body:{status:'provider_result_requires_review',sent:null,client_reference,provider_code:typeof code==='string'&&/^[a-z_]{1,60}$/.test(code)?code:'unverified_response',manual_reconciliation_required:true}});
   }
   async function refreshByReference(a, ref) {
     if (typeof ref !== 'string' || !/^tp-[a-f0-9]{64}$/.test(ref)) throw error(400,'invalid_client_reference');
@@ -159,7 +195,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
-      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.3.5', mode:'individual_pilot'});
+      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.3.6', mode:'individual_pilot'});
       if (!token || token.length < 32 || !gtmKey) throw error(503, 'configuration_required');
       const actual = req.headers.authorization || '';
       if (!timingSafeEqual(hash(actual), hash('Bearer ' + token))) throw error(401, 'unauthorized');
