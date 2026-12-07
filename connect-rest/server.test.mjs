@@ -1,5 +1,5 @@
 import test from 'node:test';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { mkdtemp, rm, readdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -102,12 +102,12 @@ test('missing member id remains partial and never promises no duplicate',async()
 }));
 
 const pilotDraft={kind:'invitation',profile_url:'https://www.linkedin.com/in/test-fixture',text:'Hola, me gustaría conectar.',member_id:'123',profile_id:'ACoAAfixture'};
-async function withPilot(run,{draft=pilotDraft,enabled=true,connections=[],response='success',auditDir}={}) {
+async function withPilot(run,{draft=pilotDraft,enabled=true,connections=[],response='success',auditDir,chatKey}={}) {
  const ownDir=auditDir===undefined;
  if(ownDir) auditDir=await mkdtemp(join(tmpdir(),'tp-pilot-test-'));
  const fingerprint=createHash('sha256').update(JSON.stringify({account_sid:account.sid,draft})).digest('hex');
  const calls=[];
- const app=createApp({env:{...env,CONNECT_ENABLE_OUTBOUND:String(enabled),CONNECT_PILOT_FINGERPRINT:fingerprint,CONNECT_AUDIT_DIR:auditDir},request:async(url,opts)=>{
+ const app=createApp({env:{...env,CONNECT_ENABLE_OUTBOUND:String(enabled),CONNECT_PILOT_FINGERPRINT:fingerprint,CONNECT_AUDIT_DIR:auditDir,CONNECT_CHAT_APPROVAL_KEY:chatKey},request:async(url,opts)=>{
    if(url.endsWith('linkedin-accounts/search'))return wrap([account]);
    if(url.endsWith('linkedin-connections/search'))return wrap(connections);
    if(url.endsWith('linkedin-connection-requests/search'))return wrap([]);
@@ -272,3 +272,69 @@ for(const response of ['success','timeout','quota']) {
   }finally{await rm(auditDir,{recursive:true,force:true});}
  });
 }
+
+const chatKey='d'.repeat(64);
+const chatActor='b'.repeat(64);
+const chatGrant=p=>({
+ chat_actor:chatActor,
+ chat_proof:createHmac('sha256',chatKey).update('owner-chat-v1:'+chatActor+':'+p.approval_token).digest('hex')
+});
+test('chat binds the owner approval to one preview and persists it before dispatch',async()=>{
+ const auditDir=await mkdtemp(join(tmpdir(),'tp-chat-'));
+ try {
+  await withPilot(async({preview,execute,calls})=>{
+   const first=await preview(urlInvitation);
+   const second=await preview({...urlInvitation,profile_url:urlInvitation.profile_url+'-two'});
+   assert.equal(first.chat_approval_available,true);
+   assert.equal(first.outbound_enabled,false);
+   assert.equal((await execute(first)).status,403);
+   assert.equal((await execute(second,chatGrant(first))).status,403);
+   assert.equal((await execute(first,{...chatGrant(first),confirmed_recipient_consent:false})).status,400);
+   assert.equal(calls.length,0);
+   const concurrent=await Promise.all([execute(first,chatGrant(first)),execute(first,chatGrant(first))]);
+   assert.deepEqual(concurrent.map(r=>r.status).sort(),[200,409]);
+   assert.equal((await execute(second,chatGrant(second))).status,200);
+   const changed=await preview({...urlInvitation,text:'Another note'});
+   assert.equal((await execute(changed,chatGrant(changed))).status,409);
+   assert.equal(calls.length,2);
+   const dm=await preview({...urlInvitation,kind:'message'});
+   assert.equal(dm.chat_approval_available,false);
+   assert.equal((await execute(dm,chatGrant(dm))).status,403);
+  },{chatKey,auditDir});
+  const receipts=(await readdir(auditDir)).filter(f=>f.startsWith('approval-'));
+  assert.ok(receipts.length>=2);
+  for(const file of receipts){
+   const record=JSON.parse(await readFile(join(auditDir,file),'utf8'));
+   assert.equal(record.actor,chatActor);
+   assert.equal(record.confirmed_recipient_consent,true);
+   assert.match(record.fingerprint,/^[a-f0-9]{64}$/);
+   assert.equal(JSON.stringify(record).includes(urlInvitation.profile_url),false);
+  }
+ }finally{await rm(auditDir,{recursive:true,force:true});}
+});
+for (const response of ['timeout','quota']) {
+ test('chat pauses the account after '+response+' across restarts',async()=>{
+  const auditDir=await mkdtemp(join(tmpdir(),'tp-chat-hold-'));
+  try {
+   await withPilot(async({preview,execute,calls})=>{
+    const first=await preview(urlInvitation);
+    assert.equal((await execute(first,chatGrant(first))).status,response==='quota'?429:502);
+    assert.equal(calls.length,1);
+   },{chatKey,auditDir,response});
+   await withPilot(async({preview,execute,calls})=>{
+    const next=await preview({...urlInvitation,profile_url:urlInvitation.profile_url+'-two'});
+    assert.equal((await execute(next,chatGrant(next))).status,409);
+    assert.equal(calls.length,0);
+   },{chatKey,auditDir});
+  }finally{await rm(auditDir,{recursive:true,force:true});}
+ });
+}
+test('chat checks profile slugs again on execution before reserving a send',async()=>{
+ const connections=[];
+ await withPilot(async({preview,execute,calls})=>{
+  const p=await preview(urlInvitation);
+  connections.push({linkedin_account_sid:account.sid,public_identifier:'test-fixture'});
+  assert.equal((await execute(p,chatGrant(p))).status,409);
+  assert.equal(calls.length,0);
+ },{chatKey,connections});
+});
