@@ -21,6 +21,47 @@ async function auditFile(dir,key,record) {
     throw error(e.code==='EEXIST'?409:503,e.code==='EEXIST'?'audit_attempt_exists_reconcile_manually':'audit_storage_unavailable');
   } finally { if(file) await file.close(); }
 }
+// Explicit, short-lived operator reconciliation for one independently verified provider rejection.
+const reviewedIncident=Object.freeze({
+  fingerprint:'43cc995c5014900e523ea7cccb84049f4233a62005f5934dbce91ed5a689c63c',providerStatus:429,
+  from:'2026-12-11T04:58:00Z',until:'2026-12-11T04:59:00Z',
+  validUntil:'2026-12-11T06:59:00Z'
+});
+export async function archiveReconciledHold(dir,accountSid,incident,now=Date.now()){
+  if(!isAbsolute(dir)||!validSid(accountSid,'ln_ac_')||incident.providerStatus!==429||now>=Date.parse(incident.validUntil))return 'not_applicable';
+  const accountHash=hash(accountSid).toString('hex');
+  const path=join(dir,'chat-invitation-'+accountHash+'.json');
+  const read=async file=>{try{return JSON.parse(await readFile(file,'utf8'))}catch(e){if(e.code==='ENOENT')return null;throw e}};
+  const lock=await read(path);
+  if(!lock)return 'absent';
+  const ref=lock.reference;
+  if(typeof ref!=='string'||!/^tp-[a-f0-9]{64}$/.test(ref)||hash(ref).toString('hex')!==incident.fingerprint)return 'different_hold';
+  const when=Date.parse(lock.at);
+  if(!(when>=Date.parse(incident.from)&&when<Date.parse(incident.until)))return 'different_hold';
+  const outcome=await read(join(dir,'result-'+ref+'.json'));
+  if(outcome?.reference!==ref||outcome.account_hash!==accountHash||outcome.status!=='provider_result_requires_review'||outcome.sent!==null)return 'audit_not_matched';
+  const proofKey='reconciled-invitation-'+incident.fingerprint;
+  const proofPath=join(dir,proofKey+'.json');
+  try{await auditFile(dir,proofKey,{reference:ref,account_hash:accountHash,original_at:lock.at,
+    status:'provider_rejection_reconciled',provider_http_status:429,at:new Date(now).toISOString(),resend:false});}
+  catch(e){
+    if(e.code!=='audit_attempt_exists_reconcile_manually')throw e;
+    const old=await read(proofPath);
+    if(old?.reference!==ref||old.account_hash!==accountHash||old.provider_http_status!==429||old.resend!==false)throw e;
+  }
+  const archive=join(dir,proofKey+'-original-hold.json');
+  try{await link(path,archive);}
+  catch(e){
+    if(e.code!=='EEXIST')throw e;
+    const old=await read(archive);
+    if(old?.reference!==ref||old.at!==lock.at)throw e;
+  }
+  // Keep the original hold, original audit, and duplicate attempt receipts on the volume.
+  // The active marker is removed only for the exact archived incident.
+  if((await read(path))?.reference!==ref)return 'different_hold';
+  await unlink(path);
+  return 'archived';
+}
 async function reserveAudit(dir,a,draft,ref) {
   if(!dir || !isAbsolute(dir)) throw error(503,'durable_audit_storage_required');
   try { if(!(await stat(dir)).isDirectory()) throw Error(); }
@@ -623,7 +664,7 @@ export function createApp({env = process.env, request = fetch, paceNow = Date.no
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
-      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.5.1', mode:'individual_pilot', audit_ready:Boolean(auditDir)});
+      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.5.2', mode:'individual_pilot', audit_ready:Boolean(auditDir)});
       if (!token || token.length < 32 || !gtmKey) throw error(503, 'configuration_required');
       const actual = req.headers.authorization || '';
       if (!timingSafeEqual(hash(actual), hash('Bearer ' + token))) throw error(401, 'unauthorized');
@@ -694,6 +735,11 @@ export function createApp({env = process.env, request = fetch, paceNow = Date.no
     } catch (e) { return send(res, e.status || 500, {error: e.code || 'internal_error'}); }
   });
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) createApp().listen(Number(process.env.PORT || 8080), '0.0.0.0');
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const recovered=await archiveReconciledHold(process.env.CONNECT_AUDIT_DIR??'',process.env.GTM_ACCOUNT_SID??'',reviewedIncident)
+    .catch(()=> 'failed_closed');
+  if(recovered!=='not_applicable')console.info('reviewed_invitation_hold:',recovered);
+  createApp().listen(Number(process.env.PORT || 8080), '0.0.0.0');
+}
 
 
