@@ -338,3 +338,55 @@ test('chat checks profile slugs again on execution before reserving a send',asyn
   assert.equal(calls.length,0);
  },{chatKey,connections});
 });
+
+
+test('existing direct conversation can be prepared and sent without a public URL only with exact pilot fingerprint', async()=>{
+ const auditDir=await mkdtemp(join(tmpdir(),'tp-thread-'));let app;const sends=[];
+ let identity={sid:'ln_cv_threadfixture',linkedin_account_sid:account.sid,messenger_type:'linkedin',is_group:false,
+ ln_member_id:'123',ln_id:'provider_thread_profile',participants:[{ln_member_id:'123',full_name:'Destinatario de prueba'}]};
+ const normalized={kind:'message',profile_url:null,text:'Hola de prueba',member_id:'123',conversation_sid:identity.sid};
+ const fingerprint=createHash('sha256').update(JSON.stringify({account_sid:account.sid,draft:normalized})).digest('hex');
+ try{
+  app=createApp({env:{...env,CONNECT_ENABLE_OUTBOUND:'true',CONNECT_PILOT_FINGERPRINT:fingerprint,CONNECT_AUDIT_DIR:auditDir},
+    request:async(url,opts)=>{
+      const b=JSON.parse(opts.body);
+      if(url.endsWith('linkedin-accounts/search'))return wrap([account]);
+      if(url.endsWith('linkedin-conversations/search'))return wrap([identity]);
+      if(url.endsWith('linkedin-connections/search'))return wrap([{linkedin_account_sid:account.sid,ln_member_id:'123'}]);
+      if(url.endsWith('linkedin-connection-requests/search'))return wrap([]);
+      if(url.endsWith('linkedin-messages/send')){
+       sends.push(b);
+       assert.equal(b.linkedin_conversation_sid,identity.sid);
+       assert.equal(b.public_identifier,undefined);
+       return Response.json({success:true,operation:'action',item:{sid:'ln_msg_fixture',linkedin_account_sid:account.sid,ln_member_id:'123',
+         linkedin_conversation_sid:identity.sid,text:b.text,sent_at:new Date().toISOString(),client_reference:b.client_reference}});
+      }
+      throw Error('No other provider endpoints');
+    }});
+  await new Promise(resolve=>app.listen(0,'127.0.0.1',resolve));
+  const post=(path,body)=>fetch('http://127.0.0.1:'+app.address().port+'/v1/outreach/'+path,{method:'POST',body:JSON.stringify(body),
+    headers:{Authorization:'Bearer '+env.CONNECT_API_TOKEN,'Content-Type':'application/json'}});
+  for(const ids of [{conversation_sid:identity.sid},{member_id:'123'},{profile_id:identity.ln_id}]){
+   const r=await post('resolve',ids);assert.equal(r.status,200);
+   const parsed=await r.json();assert.equal(parsed.conversation_sid,identity.sid);assert.equal(parsed.profile_url,null);
+  }
+  for(const extra of [{member_id:'456'},{profile_id:'wrong_provider'},{profile_url:'https://www.linkedin.com/in/another'}]){
+   assert.equal((await post('resolve',{conversation_sid:identity.sid,...extra})).status,409);
+  }
+  identity={...identity,is_group:true};
+  assert.equal((await post('resolve',{conversation_sid:identity.sid})).status,409);
+  identity={...identity,is_group:false};
+  const prepared=await post('preview',{kind:'message',conversation_sid:identity.sid,text:normalized.text});
+  assert.equal(prepared.status,200);
+  const data=await prepared.json();assert.deepEqual(data.draft,normalized);assert.equal(data.outbound_enabled,true);
+  const body={approval_token:data.approval_token,approve:true,confirmed_manual_duplicate_check:true,
+   confirmed_exact_recipient_and_text:true,confirmed_recipient_consent:true};
+  assert.equal((await post('execute',{...body,confirmed_recipient_consent:false})).status,400);
+  identity={...identity,ln_member_id:'456'};
+  assert.equal((await post('execute',body)).status,409);assert.equal(sends.length,0);
+  identity={...identity,ln_member_id:'123'};
+  const sent=await post('execute',body);
+  assert.equal(sent.status,200);assert.equal((await sent.json()).sent,true);
+  assert.equal((await post('execute',body)).status,409);assert.equal(sends.length,1);
+ }finally{if(app){app.closeAllConnections();await new Promise(resolve=>app.close(resolve));} await rm(auditDir,{recursive:true,force:true});}
+});
