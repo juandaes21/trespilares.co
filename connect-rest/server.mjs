@@ -324,18 +324,174 @@ export function createApp({env = process.env, request = fetch} = {}) {
     const fields=['sid','linkedin_conversation_sid','type','sent_at','text','is_deleted'];
     return {account_sid:a.sid,conversation_sid:sid,source:'gtm_head_refresh',fetched_at:new Date().toISOString(),items:messages.slice(0,10).map(r=>pick(r,fields))};
   }
+  async function previewOne(a,b) {
+          const draft = await prepareDraft(a,b);
+          const recent = await list('linkedin-connections', a, 'connected_at', ['ln_member_id','linkedin_url','profile_url','public_identifier']);
+          const normalized = draft.profile_url?.toLowerCase();
+          const known = recent.items.some(r => (draft.member_id && String(r.ln_member_id) === draft.member_id) ||
+            (normalized && [r.linkedin_url,r.profile_url].some(v => typeof v === 'string' && v.split(/[?#]/)[0].replace(/\/$/,'').replace('https://linkedin.com/','https://www.linkedin.com/').toLowerCase() === normalized)));
+          if (known && draft.kind === 'invitation') throw error(409, 'already_connected_in_recent_data');
+          const member_check = draft.member_id ? await checkMember(a, draft.member_id) : null;
+          if (draft.kind === 'invitation' && member_check?.stored_connection) throw error(409, 'already_connected_in_stored_data');
+          if (draft.kind === 'invitation' && member_check?.stored_pending_invitation) throw error(409, 'pending_invitation_in_stored_data');
+          const chat = chatEnabled && draft.kind === 'invitation';
+          const siteThread = chatEnabled && draft.kind === 'message' && Boolean(draft.conversation_sid && draft.member_id)
+            && member_check?.stored_connection === true && member_check?.stored_pending_invitation === false;
+          const siteFirst=chatEnabled && draft.kind==='message' && !draft.conversation_sid && Boolean(draft.member_id&&draft.profile_url)
+            && member_check?.state==='connected' && (await resolveFirstConnection(a,draft)).state==='verified_connection';
+          const packet = {draft, account_sid:a.sid, nonce:randomUUID(), expires_at:Date.now()+10*60*1000, ...(chat ? {approval_channel:'owner_chat'} : siteThread ? {approval_channel:'owner_site_thread'} : siteFirst ? {approval_channel:'owner_site_first'} : {})};
+          const payload = Buffer.from(JSON.stringify(packet)).toString('base64url');
+          return {status:'preview_only', draft, approval_token:payload+'.'+sign(payload), chat_approval_available:chat, site_thread_approval_available:siteThread||siteFirst, recent_connection_match:known, duplicate_check:member_check?'stored_member_lookup':'partial_recent_five_only', member_check, pilot_fingerprint:draftFingerprint(a,draft), pilot_eligible:true,connection_check:draft.kind==='message'&&!draft.member_id?'provider_first_degree_guard':'stored_member_lookup_if_available', required_checks:['verify_current_connection_and_pending_invitation_in_linkedin','review_recipient_and_exact_text','review_platform_terms_and_obtain_recipient_consent_for_pilot'], outbound_enabled:outboundEnabled&&draftFingerprint(a,draft)===pilotFingerprint};
+  }
+  function verifyExecution(a,b,sendRequested) {
+        if (b.approve !== true || b.confirmed_manual_duplicate_check !== true || typeof b.approval_token !== 'string' || b.approval_token.length > 15000)
+          throw error(400, 'explicit_review_required');
+        const parts = b.approval_token.split('.');
+        if (parts.length !== 2 || !timingSafeEqual(hash(parts[1]),hash(sign(parts[0])))) throw error(400, 'invalid_approval_token');
+        let packet; try { packet=JSON.parse(Buffer.from(parts[0],'base64url').toString('utf8')); } catch { throw error(400,'invalid_approval_token'); }
+        if (packet.account_sid !== a.sid || !Number.isFinite(packet.expires_at) || packet.expires_at <= Date.now()) throw error(409, 'approval_expired_or_wrong_account');
+        const draft = validateDraft({...packet.draft, member_id:packet.draft.member_id ?? undefined});
+        if (sendRequested) {
+          if (b.confirmed_recipient_consent!==true || b.confirmed_exact_recipient_and_text!==true) throw error(400,'pilot_explicit_consent_required');
+          let grant;
+          if (packet.approval_channel==='owner_chat' || (chatEnabled && draft.kind==='invitation')) {
+            if (!chatEnabled || draft.kind!=='invitation' || packet.approval_channel!=='owner_chat' ||
+                typeof b.chat_actor!=='string' || !/^[a-f0-9]{64}$/.test(b.chat_actor)) throw error(403,'chat_approval_required');
+            const proof=createHmac('sha256',approvalKey).update('owner-chat-v1:'+b.chat_actor+':'+b.approval_token).digest('hex');
+            if (typeof b.chat_proof!=='string' || !timingSafeEqual(hash(proof),hash(b.chat_proof))) throw error(403,'chat_approval_required');
+            grant={id:hash(b.approval_token).toString('hex'),actor:b.chat_actor,fingerprint:draftFingerprint(a,draft),expires_at:packet.expires_at,
+              confirmed_manual_duplicate_check:true,confirmed_exact_recipient_and_text:true,confirmed_recipient_consent:true};
+          }
+          if (['owner_site_thread','owner_site_first'].includes(packet.approval_channel)) {
+            if (!chatEnabled || draft.kind!=='message' || !draft.member_id ||
+                (packet.approval_channel==='owner_site_thread'?!draft.conversation_sid:(!draft.profile_url||Boolean(draft.conversation_sid))) ||
+                typeof b.site_actor!=='string' || !/^[a-f0-9]{64}$/.test(b.site_actor)) throw error(403,'site_thread_approval_required');
+            const proof=createHmac('sha256',approvalKey).update('owner-site-thread-v1:'+b.site_actor+':'+b.approval_token).digest('hex');
+            if (typeof b.site_proof!=='string' || !timingSafeEqual(hash(proof),hash(b.site_proof))) throw error(403,'site_thread_approval_required');
+            grant={id:hash(b.approval_token).toString('hex'),actor:b.site_actor,source:packet.approval_channel,
+              fingerprint:draftFingerprint(a,draft),expires_at:packet.expires_at,confirmed_manual_duplicate_check:true,
+              confirmed_exact_recipient_and_text:true,confirmed_recipient_consent:true};
+          }
+          return {draft,grant};
+        }
+        return {draft};
+  }
+  async function previewGroup(actions){
+    if(!accountSid||!Array.isArray(actions)||!actions.length||actions.length>5)throw error(400,'invalid_preview_group');
+    const a=await account();if(a.status!=='active')throw error(409,'account_not_active');
+    const rows=[];let stopped=false;
+    for(const input of actions){
+      if(stopped){rows.push({error:'provider_paused'});continue;}
+      try{
+        if(!input||typeof input!=='object'||!['invitation','message'].includes(input.kind)||
+          Object.keys(input).some(k=>!['kind','text','profile_url','profile_id','conversation_sid','member_id','follow_up','first_message'].includes(k)))throw error(400,'invalid_draft');
+        const b=pick(input,['kind','text','profile_url','profile_id','conversation_sid','member_id']);
+        let resolved;
+        if(input.first_message===true){
+          if(b.kind!=='message'||b.conversation_sid||b.profile_id||input.follow_up)throw error(400,'invalid_first_message');
+          resolved=await resolveFirstConnection(a,b);
+          b.member_id=resolved.member_id;b.profile_url=resolved.profile_url;
+        }else if(b.member_id||b.profile_id||b.conversation_sid){
+          resolved=await resolveRecipient(a,b);
+          if(b.kind==='message')b.conversation_sid=resolved.conversation_sid;else delete b.conversation_sid;
+          b.member_id=resolved.member_id;
+          if(resolved.profile_url)b.profile_url=resolved.profile_url;else delete b.profile_url;
+        }
+        if(input.follow_up===true){
+          if(!b.conversation_sid)throw error(409,'existing_conversation_required');
+          const last=(await recentThread(a,b.conversation_sid)).items[0];
+          if(!last||last.type!=='outbox'||last.is_deleted===true||!Number.isFinite(Date.parse(last.sent_at)))throw error(409,'follow_up_obsolete');
+          b.follow_up_after=last.sent_at;
+        }
+        rows.push({preview:await previewOne(a,b),display_name:resolved?.display_name??null});
+      }catch(e){
+        rows.push({error:e?.code??'preview_unavailable'});
+        if(e?.status===429||e?.status>=500||e?.status===403)stopped=true;
+      }
+    }
+    return {rows,stopped};
+  }
+  const running=new Map();
+  async function startLargeJob(tenant,id,input,expires){
+    if(running.has(tenant))throw error(409,'another_batch_is_running');
+    if(!Array.isArray(input)||input.length<1||input.length>30)throw error(400,'invalid_selection');
+    const a=await account();if(a.status!=='active')throw error(409,'account_not_active');
+    let last=0;
+    const prepared=input.map(entry=>{
+      const n=entry?.row;
+      if(!Number.isInteger(n)||n<=last||n>30||!entry?.payload)throw error(400,'invalid_selection');
+      last=n;const {draft,grant}=verifyExecution(a,entry.payload,true);
+      if(!grant)throw error(403,'batch_owner_proof_required');
+      return {row:n,draft,grant};
+    });
+    const debugKey='batch-job-'+tenant+'-'+id;
+    const claim='batch-claim-'+tenant+'-'+id;
+    try{
+      await stat(join(auditDir,'chat-invitation-'+hash(a.sid).toString('hex')+'.json'));
+      throw error(409,'account_hold_requires_reconciliation');
+    }catch(e){if(e.code!=='ENOENT')throw e;}
+    // Reserve the whole approved selection before dispatch. The receipt contains only row
+    // numbers and hashes; no plaintext or provider credentials are stored on disk.
+    if(running.has(tenant))throw error(409,'another_batch_is_running');
+    running.set(tenant,id);
+    try{
+      await auditFile(auditDir,claim,{state:'reserved',channel:'reviewed_job',at:new Date().toISOString(),rows:prepared.map(r=>r.row),digest:hash(JSON.stringify(prepared.map(r=>[r.row,r.grant.id]))).toString('hex')});
+    }catch(e){running.delete(tenant);throw e;}
+    // The run belongs to the service, not the Web request. On restart it is never replayed.
+    // Read-only status can still see durable, per-action receipts already written.
+    (async()=>{
+      let stop=false;
+      for(let start=0;start<prepared.length;start+=5){
+        for(const row of prepared.slice(start,start+5)){
+          if(stop||Date.now()>=expires){stop=true;continue;}
+          const rowFile=debugKey+'-row-'+row.row;
+          try{
+            await auditFile(auditDir,rowFile+'-start',{at:new Date().toISOString()});
+            const result=await sendPilot(a,row.draft,row.grant);
+            const body=result.body;
+            const state=body.sent===true?'provider_confirmed':'uncertain';
+            await auditFile(auditDir,rowFile,{state,client_reference:body.client_reference,sent_at:body.sent_at});
+            if(state!=='provider_confirmed')stop=true;
+          }catch(e){
+            // A known HTTP precondition rejection occurred before provider dispatch.
+            const state=e?.status>=400&&e?.status<500?'blocked':'uncertain';
+            await auditFile(auditDir,rowFile,{state,error:e?.code??'dispatch_not_verified'}).catch(()=>{});
+            stop=true;
+          }
+        }
+      }
+      await auditFile(auditDir,debugKey+'-finished',{at:new Date().toISOString()});
+    })().catch(()=>{}).finally(()=>running.delete(tenant));
+    return {queued:true};
+  }
+  async function jobStatus(tenant,id){
+    const claim='batch-claim-'+tenant+'-'+id, key='batch-job-'+tenant+'-'+id;
+    const get=async name=>{try{return JSON.parse(await readFile(join(auditDir,name+'.json'),'utf8'));}
+      catch(e){if(e.code==='ENOENT')return null;throw e;}};
+    const job=await get(claim);
+    if(!job||!Array.isArray(job.rows))throw error(404,'batch_job_not_found');
+    const done=Boolean(await get(key+'-finished')),active=!done&&running.get(tenant)===id;
+    const rows=await Promise.all(job.rows.map(async row=>{
+      const r=await get(key+'-row-'+row);
+      if(r)return {row,...r};
+      const started=await get(key+'-row-'+row+'-start');
+      return {row,state:started?(active?'executing':'uncertain'):'pending'};
+    }));
+    return {status:done?'batch_finished':active?'batch_running':'batch_interrupted',rows};
+  }
   // Only the authenticated Bridge can store opaque, owner-sealed data on the existing volume.
   const batchFiles = /^batch-([a-f0-9]{24})-([0-9]{13})-([a-f0-9-]{36})\.json$/;
   async function batchStorage(req) {
     if(!accountSid || !isAbsolute(auditDir) || !/^[a-f0-9]{64}$/.test(approvalKey) || approvalKey===token)
       throw error(503,'batch_storage_unavailable');
-    const b=await jsonBody(req,88000), {op,id,expires,opaque,digest,channel}=b;
+    const b=await jsonBody(req,1260000), {op,id,expires,opaque,digest,channel}=b;
     const now=Date.now(), stamp=Number(req.headers['x-tp-batch-time']);
     const auth=createHmac('sha256',approvalKey).update('batch-store-v1:'+JSON.stringify([stamp,b])).digest('hex');
     if(!Number.isSafeInteger(stamp)||Math.abs(stamp-now)>60_000||
       !timingSafeEqual(hash(auth),hash(String(req.headers['x-tp-batch-proof']||''))))
       throw error(403,'bridge_only');
     const tenant=hash(accountSid).toString('hex').slice(0,24);
+    if(op==='preview')return previewGroup(b.actions);
     const contents=await readdir(auditDir,{withFileTypes:true});
     const oldResults=contents.filter(n=>n.isFile()&&n.name.startsWith('batch-result-'+tenant+'-'));
     for(const row of oldResults){
@@ -347,7 +503,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
     const valid=[];
     for(const name of names){
       const [, , until, key]=batchFiles.exec(name);
-      if(Number(until)+300_000>now)valid.push([name,Number(until),key]);
+      if(Number(until)+86400000>now)valid.push([name,Number(until),key]);
       else await unlink(join(auditDir,name)).catch(e=>{if(e.code!=='ENOENT')throw e;});
     }
     const withState=async ([name,until,key])=>{
@@ -357,14 +513,43 @@ export function createApp({env = process.env, request = fetch} = {}) {
       catch(e){if(e.code!=='ENOENT')throw e;}
       if(receipt)try{result=JSON.parse(await readFile(join(auditDir,'batch-result-'+tenant+'-'+key+'.json'),'utf8')).opaque;}
       catch(e){if(e.code!=='ENOENT')throw e;}
-      return {id:key,expires:until,opaque:row.opaque,state:receipt?'claimed':'review',...(result?{receipt:result}:{})};
+      return {id:key,expires:until,opaque:row.opaque,state:receipt?'claimed':'review',job:receipt?.channel==='reviewed_job',...(result?{receipt:result}:{})};
     };
     if(op==='list'){
       const records=valid.filter(x=>x[1]>now).sort((x,y)=>y[1]-x[1]).slice(0,20);
-      return {batches:await Promise.all(records.map(withState))};
+      if(b.compact!==true)return {batches:await Promise.all(records.map(withState))};
+      const summaries=[];
+      for(const item of valid.sort((x,y)=>y[1]-x[1])){
+        if(summaries.length===20)break;
+        const [name,until,key]=item;
+        // Read small claim metadata only; listing never loads large encrypted payloads.
+        let claim=null;
+        try{claim=JSON.parse(await readFile(join(auditDir,'batch-claim-'+tenant+'-'+key+'.json'),'utf8'));}
+        catch(e){if(e.code!=='ENOENT')throw e;}
+        if((!claim&&until<=now)||claim?.state==='superseded')continue;
+        summaries.push({id:key,expires:until,state:claim?'claimed':'review',has_result:claim?.channel==='reviewed_job'});
+      }
+      return {batches:summaries};
     }
     if(typeof id!=='string'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id))throw error(400,'invalid_batch_reference');
     const resultKey='batch-result-'+tenant+'-'+id;
+    if(op==='job_status')return jobStatus(tenant,id);
+    if(op==='recover_once'){
+      const job=await jobStatus(tenant,id);
+      if(job.status!=='batch_finished'||!job.rows.some(r=>r.state==='pending'))throw error(409,'no_recoverable_rows');
+      await auditFile(auditDir,'batch-recovery-'+tenant+'-'+id,{at:new Date().toISOString()});
+      return {reserved:true};
+    }
+    if(op==='supersede'){
+      if(!valid.some(row=>row[2]===id&&row[1]>now))throw error(404,'batch_reference_not_found');
+      await auditFile(auditDir,'batch-claim-'+tenant+'-'+id,{state:'superseded',at:new Date().toISOString()});
+      return {superseded:true};
+    }
+    if(op==='get'){
+      const record=valid.find(x=>x[2]===id);
+      if(!record)throw error(404,'batch_reference_not_found');
+      return withState(record);
+    }
     if(op==='result'){
       let row;try{row=JSON.parse(await readFile(join(auditDir,resultKey+'.json'),'utf8'));}
       catch(e){if(e.code==='ENOENT')throw error(404,'batch_reference_not_found');throw e;}
@@ -375,8 +560,8 @@ export function createApp({env = process.env, request = fetch} = {}) {
        throw error(400,'invalid_batch_reference');
     const name='batch-'+tenant+'-'+expires+'-'+id+'.json';
     if(op==='put'){
-      if(valid.length>=20)throw error(429,'too_many_active_batches');
-      if(typeof opaque!=='string'||!/^tpbq1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{20,71000}$/.test(opaque))
+      if(valid.filter(x=>x[1]>now).length>=20)throw error(429,'too_many_active_batches');
+      if(typeof opaque!=='string'||opaque.length>1200000||!/^tpbq1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{20,}$/.test(opaque))
         throw error(400,'invalid_envelope');
       const tmp=join(auditDir,'batch-tmp-'+randomUUID());
       try{
@@ -388,6 +573,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
     }
     const entry=valid.find(x=>x[0]===name);
     if(!entry)throw error(404,'batch_reference_not_found');
+    if(op==='start_job')return startLargeJob(tenant,id,b.selection,expires);
     if(op==='complete'){
       if(typeof opaque!=='string'||!/^tpbo1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{20,23000}$/.test(opaque))throw error(400,'invalid_envelope');
       await stat(join(auditDir,'batch-claim-'+tenant+'-'+id+'.json'));
@@ -408,7 +594,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
-      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.4.3', mode:'individual_pilot', audit_ready:Boolean(auditDir)});
+      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.5.0', mode:'individual_pilot', audit_ready:Boolean(auditDir)});
       if (!token || token.length < 32 || !gtmKey) throw error(503, 'configuration_required');
       const actual = req.headers.authorization || '';
       if (!timingSafeEqual(hash(actual), hash('Bearer ' + token))) throw error(401, 'unauthorized');
@@ -443,52 +629,10 @@ export function createApp({env = process.env, request = fetch} = {}) {
         const a = await account();
         if (a.status !== 'active') throw error(409, 'account_not_active');
         if (url.pathname.endsWith('/preview')) {
-          const draft = await prepareDraft(a,b);
-          const recent = await list('linkedin-connections', a, 'connected_at', ['ln_member_id','linkedin_url','profile_url','public_identifier']);
-          const normalized = draft.profile_url?.toLowerCase();
-          const known = recent.items.some(r => (draft.member_id && String(r.ln_member_id) === draft.member_id) ||
-            (normalized && [r.linkedin_url,r.profile_url].some(v => typeof v === 'string' && v.split(/[?#]/)[0].replace(/\/$/,'').replace('https://linkedin.com/','https://www.linkedin.com/').toLowerCase() === normalized)));
-          if (known && draft.kind === 'invitation') throw error(409, 'already_connected_in_recent_data');
-          const member_check = draft.member_id ? await checkMember(a, draft.member_id) : null;
-          if (draft.kind === 'invitation' && member_check?.stored_connection) throw error(409, 'already_connected_in_stored_data');
-          if (draft.kind === 'invitation' && member_check?.stored_pending_invitation) throw error(409, 'pending_invitation_in_stored_data');
-          const chat = chatEnabled && draft.kind === 'invitation';
-          const siteThread = chatEnabled && draft.kind === 'message' && Boolean(draft.conversation_sid && draft.member_id)
-            && member_check?.stored_connection === true && member_check?.stored_pending_invitation === false;
-          const siteFirst=chatEnabled && draft.kind==='message' && !draft.conversation_sid && Boolean(draft.member_id&&draft.profile_url)
-            && member_check?.state==='connected' && (await resolveFirstConnection(a,draft)).state==='verified_connection';
-          const packet = {draft, account_sid:a.sid, nonce:randomUUID(), expires_at:Date.now()+10*60*1000, ...(chat ? {approval_channel:'owner_chat'} : siteThread ? {approval_channel:'owner_site_thread'} : siteFirst ? {approval_channel:'owner_site_first'} : {})};
-          const payload = Buffer.from(JSON.stringify(packet)).toString('base64url');
-          return send(res, 200, {status:'preview_only', draft, approval_token:payload+'.'+sign(payload), chat_approval_available:chat, site_thread_approval_available:siteThread||siteFirst, recent_connection_match:known, duplicate_check:member_check?'stored_member_lookup':'partial_recent_five_only', member_check, pilot_fingerprint:draftFingerprint(a,draft), pilot_eligible:true,connection_check:draft.kind==='message'&&!draft.member_id?'provider_first_degree_guard':'stored_member_lookup_if_available', required_checks:['verify_current_connection_and_pending_invitation_in_linkedin','review_recipient_and_exact_text','review_platform_terms_and_obtain_recipient_consent_for_pilot'], outbound_enabled:outboundEnabled&&draftFingerprint(a,draft)===pilotFingerprint});
+          return send(res,200,await previewOne(a,b));
         }
-        if (b.approve !== true || b.confirmed_manual_duplicate_check !== true || typeof b.approval_token !== 'string' || b.approval_token.length > 7000)
-          throw error(400, 'explicit_review_required');
-        const parts = b.approval_token.split('.');
-        if (parts.length !== 2 || !timingSafeEqual(hash(parts[1]),hash(sign(parts[0])))) throw error(400, 'invalid_approval_token');
-        let packet; try { packet=JSON.parse(Buffer.from(parts[0],'base64url').toString('utf8')); } catch { throw error(400,'invalid_approval_token'); }
-        if (packet.account_sid !== a.sid || !Number.isFinite(packet.expires_at) || packet.expires_at <= Date.now()) throw error(409, 'approval_expired_or_wrong_account');
-        const draft = validateDraft({...packet.draft, member_id:packet.draft.member_id ?? undefined});
-        if (url.pathname.endsWith('/execute')) {
-          if (b.confirmed_recipient_consent!==true || b.confirmed_exact_recipient_and_text!==true) throw error(400,'pilot_explicit_consent_required');
-          let grant;
-          if (packet.approval_channel==='owner_chat' || (chatEnabled && draft.kind==='invitation')) {
-            if (!chatEnabled || draft.kind!=='invitation' || packet.approval_channel!=='owner_chat' ||
-                typeof b.chat_actor!=='string' || !/^[a-f0-9]{64}$/.test(b.chat_actor)) throw error(403,'chat_approval_required');
-            const proof=createHmac('sha256',approvalKey).update('owner-chat-v1:'+b.chat_actor+':'+b.approval_token).digest('hex');
-            if (typeof b.chat_proof!=='string' || !timingSafeEqual(hash(proof),hash(b.chat_proof))) throw error(403,'chat_approval_required');
-            grant={id:hash(b.approval_token).toString('hex'),actor:b.chat_actor,fingerprint:draftFingerprint(a,draft),expires_at:packet.expires_at,
-              confirmed_manual_duplicate_check:true,confirmed_exact_recipient_and_text:true,confirmed_recipient_consent:true};
-          }
-          if (['owner_site_thread','owner_site_first'].includes(packet.approval_channel)) {
-            if (!chatEnabled || draft.kind!=='message' || !draft.member_id ||
-                (packet.approval_channel==='owner_site_thread'?!draft.conversation_sid:(!draft.profile_url||Boolean(draft.conversation_sid))) ||
-                typeof b.site_actor!=='string' || !/^[a-f0-9]{64}$/.test(b.site_actor)) throw error(403,'site_thread_approval_required');
-            const proof=createHmac('sha256',approvalKey).update('owner-site-thread-v1:'+b.site_actor+':'+b.approval_token).digest('hex');
-            if (typeof b.site_proof!=='string' || !timingSafeEqual(hash(proof),hash(b.site_proof))) throw error(403,'site_thread_approval_required');
-            grant={id:hash(b.approval_token).toString('hex'),actor:b.site_actor,source:packet.approval_channel,
-              fingerprint:draftFingerprint(a,draft),expires_at:packet.expires_at,confirmed_manual_duplicate_check:true,
-              confirmed_exact_recipient_and_text:true,confirmed_recipient_consent:true};
-          }
+        const {draft,grant}=verifyExecution(a,b,url.pathname.endsWith('/execute'));
+        if(url.pathname.endsWith('/execute')){
           const result=await sendPilot(a,draft,grant);
           return send(res,result.httpStatus,result.body);
         }
