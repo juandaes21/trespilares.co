@@ -1,8 +1,9 @@
 import http from 'node:http';
 import { timingSafeEqual, createHash, createHmac, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { open, stat, unlink, readFile, readdir, link } from 'node:fs/promises';
+import { open, stat, unlink, readFile, readdir, link, rename } from 'node:fs/promises';
 import { join, isAbsolute } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 const BASE = 'https://app.gtm-api.com/linkedin/v4';
 const hash = s => createHash('sha256').update(s).digest();
@@ -43,7 +44,7 @@ async function reserveAudit(dir,a,draft,ref) {
 }
 const validSid = (s, prefix) => typeof s === 'string' && s.startsWith(prefix) && /^[a-zA-Z0-9_-]{6,100}$/.test(s);
 
-export function createApp({env = process.env, request = fetch} = {}) {
+export function createApp({env = process.env, request = fetch, paceNow = Date.now, paceWait = sleep} = {}) {
   const token = env.CONNECT_API_TOKEN || '';
   const gtmKey = env.GTM_API_KEY || '';
   const accountSid = env.GTM_ACCOUNT_SID || '';
@@ -412,6 +413,32 @@ export function createApp({env = process.env, request = fetch} = {}) {
     return {rows,stopped};
   }
   const running=new Map();
+  // This is a minimum pause between attempts, not a workaround for GTM quotas.
+  const configuredInterval=Number(env.CONNECT_BATCH_INVITATION_INTERVAL_MS??30000);
+  const invitationInterval=Number.isSafeInteger(configuredInterval)&&configuredInterval>=30000&&configuredInterval<=300000?configuredInterval:30000;
+  async function reserveInvitationWindow(tenant,expires){
+    const file=join(auditDir,'invitation-pace-'+tenant+'.json');
+    let last=null;
+    try{last=JSON.parse(await readFile(file,'utf8')).at;}
+    catch(e){if(e.code!=='ENOENT')throw e;}
+    if(last!==null&&(!Number.isSafeInteger(last)||last<0))throw error(503,'invitation_pace_unavailable');
+    const earliest=last===null?paceNow():last+invitationInterval;
+    // Do not stretch the grant or mark an action attempted if it cannot wait.
+    if(Date.now()+Math.max(0,earliest-paceNow())>=expires)return false;
+    let delay=earliest-paceNow();
+    while(delay>0){
+      await paceWait(delay);
+      if(Date.now()>=expires)return false;
+      delay=earliest-paceNow();
+    }
+    if(Date.now()>=expires)return false;
+    const scratch='invitation-pace-tmp-'+randomUUID();
+    try{
+      await auditFile(auditDir,scratch,{at:paceNow()});
+      await rename(join(auditDir,scratch+'.json'),file);
+    }finally{await unlink(join(auditDir,scratch+'.json')).catch(e=>{if(e.code!=='ENOENT')throw e;});}
+    return Date.now()<expires;
+  }
   async function startLargeJob(tenant,id,input,expires){
     if(running.has(tenant))throw error(409,'another_batch_is_running');
     if(!Array.isArray(input)||input.length<1||input.length>30)throw error(400,'invalid_selection');
@@ -446,11 +473,13 @@ export function createApp({env = process.env, request = fetch} = {}) {
           if(stop||Date.now()>=expires){stop=true;continue;}
           const rowFile=debugKey+'-row-'+row.row;
           try{
+            if(row.draft.kind==='invitation'&&!await reserveInvitationWindow(tenant,Math.min(expires,row.grant.expires_at))){stop=true;continue;}
+            if(Date.now()>=Math.min(expires,row.grant.expires_at)){stop=true;continue;}
             await auditFile(auditDir,rowFile+'-start',{at:new Date().toISOString()});
             const result=await sendPilot(a,row.draft,row.grant);
             const body=result.body;
             const state=body.sent===true?'provider_confirmed':'uncertain';
-            await auditFile(auditDir,rowFile,{state,client_reference:body.client_reference,sent_at:body.sent_at});
+            await auditFile(auditDir,rowFile,{state,client_reference:body.client_reference,sent_at:body.sent_at,...(result.httpStatus===429?{error:"provider_rate_limited"}:{})});
             if(state!=='provider_confirmed')stop=true;
           }catch(e){
             // A known HTTP precondition rejection occurred before provider dispatch.
@@ -594,7 +623,7 @@ export function createApp({env = process.env, request = fetch} = {}) {
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
-      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.5.0', mode:'individual_pilot', audit_ready:Boolean(auditDir)});
+      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {service:'tres-pilares-connect', version:'0.5.1', mode:'individual_pilot', audit_ready:Boolean(auditDir)});
       if (!token || token.length < 32 || !gtmKey) throw error(503, 'configuration_required');
       const actual = req.headers.authorization || '';
       if (!timingSafeEqual(hash(actual), hash('Bearer ' + token))) throw error(401, 'unauthorized');
