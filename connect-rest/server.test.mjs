@@ -340,14 +340,14 @@ test('chat checks profile slugs again on execution before reserving a send',asyn
 });
 
 
-test('existing direct conversation can be prepared and sent without a public URL only with exact pilot fingerprint', async()=>{
+for(const siteReview of [false,true])test('existing direct conversation without a public URL: '+(siteReview?'isolated owner Site approval':'exact legacy fingerprint'), async()=>{
  const auditDir=await mkdtemp(join(tmpdir(),'tp-thread-'));let app;const sends=[];
  let identity={sid:'ln_cv_threadfixture',linkedin_account_sid:account.sid,messenger_type:'linkedin',is_group:false,
  ln_member_id:'123',ln_id:'provider_thread_profile',participants:[{ln_member_id:'123',full_name:'Destinatario de prueba'}]};
  const normalized={kind:'message',profile_url:null,text:'Hola de prueba',member_id:'123',conversation_sid:identity.sid};
  const fingerprint=createHash('sha256').update(JSON.stringify({account_sid:account.sid,draft:normalized})).digest('hex');
  try{
-  app=createApp({env:{...env,CONNECT_ENABLE_OUTBOUND:'true',CONNECT_PILOT_FINGERPRINT:fingerprint,CONNECT_AUDIT_DIR:auditDir},
+  app=createApp({env:{...env,CONNECT_ENABLE_OUTBOUND:'true',CONNECT_PILOT_FINGERPRINT:siteReview?'':fingerprint,CONNECT_AUDIT_DIR:auditDir,...(siteReview?{CONNECT_CHAT_APPROVAL_KEY:chatKey}:{})},
     request:async(url,opts)=>{
       const b=JSON.parse(opts.body);
       if(url.endsWith('linkedin-accounts/search'))return wrap([account]);
@@ -378,9 +378,19 @@ test('existing direct conversation can be prepared and sent without a public URL
   identity={...identity,is_group:false};
   const prepared=await post('preview',{kind:'message',conversation_sid:identity.sid,text:normalized.text});
   assert.equal(prepared.status,200);
-  const data=await prepared.json();assert.deepEqual(data.draft,normalized);assert.equal(data.outbound_enabled,true);
+  const data=await prepared.json();assert.deepEqual(data.draft,normalized);assert.equal(data.outbound_enabled,!siteReview);assert.equal(data.site_thread_approval_available,siteReview);
   const body={approval_token:data.approval_token,approve:true,confirmed_manual_duplicate_check:true,
    confirmed_exact_recipient_and_text:true,confirmed_recipient_consent:true};
+  if(siteReview) {
+   assert.equal((await post('execute',body)).status,403);
+   assert.equal((await post('execute',{...body,...chatGrant(data)})).status,403);
+   const wrong=createHmac('sha256',chatKey).update('owner-chat-v1:'+chatActor+':'+data.approval_token).digest('hex');
+   assert.equal((await post('execute',{...body,site_actor:chatActor,site_proof:wrong})).status,403);
+   Object.assign(body,{site_actor:chatActor,site_proof:createHmac('sha256',chatKey)
+      .update('owner-site-thread-v1:'+chatActor+':'+data.approval_token).digest('hex')});
+   const other=await (await post('preview',{kind:'message',conversation_sid:identity.sid,text:'Otro texto'})).json();
+   assert.equal((await post('execute',{...body,approval_token:other.approval_token})).status,403);
+  }
   assert.equal((await post('execute',{...body,confirmed_recipient_consent:false})).status,400);
   identity={...identity,ln_member_id:'456'};
   assert.equal((await post('execute',body)).status,409);assert.equal(sends.length,0);
@@ -388,5 +398,14 @@ test('existing direct conversation can be prepared and sent without a public URL
   const sent=await post('execute',body);
   assert.equal(sent.status,200);assert.equal((await sent.json()).sent,true);
   assert.equal((await post('execute',body)).status,409);assert.equal(sends.length,1);
+  if(siteReview) {
+   const audit=(await readdir(auditDir)).filter(n=>n.startsWith('approval-'));
+   assert.equal(audit.length,1);
+   const recorded=JSON.parse(await readFile(join(auditDir,audit[0]),'utf8'));
+   assert.equal(recorded.source,'owner_site_thread');
+   assert.equal(recorded.confirmed_recipient_consent,true);
+   assert.ok(!JSON.stringify(recorded).includes(normalized.text));
+  }
  }finally{if(app){app.closeAllConnections();await new Promise(resolve=>app.close(resolve));} await rm(auditDir,{recursive:true,force:true});}
 });
+

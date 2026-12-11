@@ -69,3 +69,10 @@ El titular revisa el perfil y la nota, confirma el consentimiento del destinatar
 - La vista previa de un mensaje por hilo puede tener profile_url nulo. Se firma el mismo hilo, miembro y texto que se verifica de nuevo en la ejecución. El proveedor recibe el SID del hilo; su resultado debe coincidir con hilo, texto y miembro antes de marcar envío confirmado. Si se indica follow_up_after, el último mensaje almacenado debe seguir siendo la salida revisada y el proveedor recibe stop_if_replied_after. No sustituye verificar la conversación en LinkedIn.
 - La autorización de mensajes sigue siendo el piloto individual por huella exacta; no se reutiliza la autorización de invitaciones. La cola es del Site, no un endpoint de campañas. El backend conserva las reservas persistentes y no reintenta resultados inciertos.
 - GET /v1/outreach/status?client_reference=tp-… consulta solo registros de esta versión vinculados a la cuenta, sin escribir ni consultar LinkedIn. Un resultado no encontrado no autoriza repetir una acción.
+
+
+## v0.4.2 — Aprobación de mensajes de hilo desde la bandeja privada
+
+El canal `owner_site_thread` se anuncia por borrador únicamente para un hilo directo resuelto, miembro exacto y conexión almacenada sin invitación pendiente. Usa el interruptor general y el secreto de aprobación existente. Una vista previa no es un envío. El Site solo construye el comprobante de este canal tras recuperar un paquete emitido por su bandeja autenticada, con aprobación específica de titular, texto y destinatario, consentimiento y verificación de duplicados. La firma usa un dominio separado (`owner-site-thread-v1`), ligado al actor y al token exacto; los comprobantes de invitación no sirven aquí. El Site no crea ese comprobante desde la herramienta de envío individual.
+
+Railway revalida cuenta, miembro, hilo, estado y, si aplica, seguimiento. Mantiene reservas persistentes, verificación de la respuesta del proveedor y el mismo bloqueo por cuenta cuando el resultado es incierto. Mensajes por URL sin hilo y clientes anteriores conservan el piloto por huella. No se añaden secretos ni servicios. No habilita envíos en el proceso de publicar o probar.
